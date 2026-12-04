@@ -147,16 +147,16 @@ waiting commands, or a wait longer than the command's timeout, returns
 
 | Action | Params | Response data |
 |---|---|---|
-| `get_status` | – | `state`, `device_id`, `camera_id`, `app_version`, `uptime_s`, `commands_handled`, `preview_frames`, `health`, `stream` |
-| `capture` | `quality` 1–100, `max_dimension`, `width`, `height`, `camera_id`, `zoom_ratio`, `torch`, `flash_mode`, `focus_mode`, `exposure_compensation` (all optional) | `mime_type`, `width`, `height`, `camera_id`, `bytes`, `payload_follows: true` |
+| `get_status` | – | `state`, `device_id`, `camera_id`, `app_version`, `uptime_s`, `commands_handled`, `preview_frames`, `health`, `stream`, `settings` (see below) |
+| `capture` | `quality` 1–100, `max_dimension`, `width`, `height`, `camera_id`, `zoom_ratio`, `torch`, `flash_mode`, `focus_mode`, `exposure_compensation`, `focus_x` + `focus_y` (0..1 upright point to focus and meter on first; needs `focus_point`) (all optional) | `mime_type`, `width`, `height`, `camera_id`, `bytes`, `payload_follows: true` |
 | `preview_frame` | `max_dimension` 160–1280 (default 640), `quality` (default 70) | same as `capture`; frame comes from the live analysis stream (no shutter sequence) |
 | `stream_start` | `fps` 0.2–5, `max_dimension` 160–1280, `quality`, `duration_s` 5–300 | `stream_id`, `fps`, `max_dimension`, `duration_s` |
 | `stream_stop` | `stream_id` (optional) | `stopped` (false if nothing was streaming) |
 | `set_zoom` | `zoom_ratio` (required) | `zoom_ratio` applied after clamping |
 | `set_torch` | `enabled` | `enabled` |
 | `set_flash` | `mode`: off / auto / on | `mode` |
-| `set_focus` | `mode`: continuous / auto / manual, `distance` 0.0 (infinity) – 1.0 (closest) for manual | `mode`, plus `focused` (auto) or `distance`, `diopters` (manual) |
-| `set_exposure` | `exposure_compensation` (EV steps, 0 = neutral) | `exposure_compensation` applied after clamping |
+| `set_focus` | `mode`: continuous / auto / manual, `distance` 0.0 (infinity) – 1.0 (closest) for manual, `x` + `y` (0..1 upright point, auto only; needs `focus_point`) | `mode`, plus `focused` (auto), `point` + `held: true` (auto at a point) or `distance`, `diopters` (manual) |
+| `set_exposure` | `exposure_compensation` (EV steps, 0 = neutral). Optional: `mode` auto / manual, `iso`, `exposure_time_ns` (manual; needs `manual_exposure`), `ae_lock`, `awb_lock` (bool), `antibanding` off / 50hz / 60hz / auto | EV only: `exposure_compensation` applied after clamping. With any optional field: `mode`, `exposure_compensation`, `iso`, `exposure_time_ns`, `shutter` (manual), `ae_lock`, `awb_lock`, `antibanding` |
 | `select_camera` | `camera_id` (required) | `camera_id`, `capabilities` |
 
 Capture sizing: `max_dimension`, `width` and `height` are upper bounds. The
@@ -166,6 +166,44 @@ applies when the image is re-encoded (resized or rotated); an untouched sensor
 JPEG is sent as-is.
 
 A control the active camera does not support returns `UNSUPPORTED_CONTROL`.
+
+### Exposure and focus point (app 0.6.0+)
+
+- Controls `manual_exposure`, `ae_lock`, `awb_lock`, `antibanding` and
+  `focus_point` appear in a camera's `controls` only when its Camera2
+  characteristics support them. Per camera, `iso_range` and
+  `exposure_time_range_ns` (manual exposure), `antibanding_modes`, `ae_lock`,
+  `awb_lock` and `focus_point` are reported too.
+- `set_exposure` with `iso` and/or `exposure_time_ns` switches to manual
+  exposure; a value that is not given keeps the current manual value or the
+  last value auto exposure used. Values are clamped to the reported ranges.
+  `mode: "auto"` returns to auto exposure. Fields that are not sent keep
+  their current value. A `set_exposure` with only `exposure_compensation` (or
+  nothing) behaves as before.
+- `set_focus` / `capture` with a point run one AF + AE scan at that point and
+  hold it (no auto-cancel) until the next `set_focus`.
+- Manual focus, manual exposure, locks and anti-banding are applied together,
+  so changing one keeps the others. They reset when another camera is
+  selected and are restored when the same camera is reopened after an error.
+- Older apps ignore these fields, so the MCP server only sends them when the
+  active camera lists the matching control.
+
+`get_status.settings`:
+
+```json
+{
+  "camera_id": "0", "zoom_ratio": 1.0, "torch": false, "flash_mode": "off",
+  "focus": {"mode": "auto", "point": {"x": 0.4, "y": 0.6}},
+  "exposure": {"mode": "manual", "exposure_compensation": 0, "iso": 100,
+               "exposure_time_ns": 2000000, "shutter": "1/500 s",
+               "ae_lock": false, "awb_lock": true, "antibanding": "50hz"},
+  "measured": {"iso": 100, "exposure_time_ns": 2000000, "shutter": "1/500 s",
+               "focus_diopters": 7.9, "ae_state": "inactive", "af_state": "focused_locked"}
+}
+```
+
+`measured` is what the sensor reported for the latest frame, so in auto mode it
+shows the ISO and shutter time auto exposure picked.
 `preview_frame` and `stream_start` return `UNSUPPORTED_CONTROL` when the
 active camera cannot run stills and live frames together; the gateway then
 falls back to a small `capture` for previews.

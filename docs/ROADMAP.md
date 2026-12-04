@@ -28,7 +28,8 @@ Exit: an MCP client can request a photo from the Android phone over LAN.
 - [x] Report supported capabilities.
 - [x] Set zoom ratio where supported.
 - [x] Autofocus and manual focus where supported.
-- [x] Exposure compensation where supported (ISO / shutter not exposed).
+- [x] Exposure compensation where supported.
+- [x] Manual ISO / shutter, AE / AWB lock, anti-banding and focus-at-a-point where the camera supports them.
 - [x] Torch control.
 - [x] Camera selection and lens mapping UI.
 

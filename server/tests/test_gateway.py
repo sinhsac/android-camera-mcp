@@ -314,3 +314,31 @@ def test_preview_falls_back_to_capture_for_old_apps():
             await gw.stop()
 
     asyncio.run(scenario())
+
+
+def test_capture_forwards_focus_point_and_validates_it():
+    async def scenario():
+        gw = await _start_gateway()
+        try:
+            dev = FakeDevice(gw.port)
+            await dev.connect()
+
+            half = await gw.capture("android-test", focus_x=0.5, timeout=5)
+            assert half["error"]["code"] == "INVALID_ARGUMENT"
+            outside = await gw.capture("android-test", focus_x=1.2, focus_y=0.5, timeout=5)
+            assert outside["error"]["code"] == "INVALID_ARGUMENT"
+
+            task = asyncio.create_task(
+                gw.capture("android-test", focus_x=0.25, focus_y=0.75, timeout=5)
+            )
+            cmd = await dev.recv()
+            assert cmd["action"] == "capture"
+            assert cmd["params"]["focus_x"] == 0.25
+            assert cmd["params"]["focus_y"] == 0.75
+            await dev.reply_capture(cmd, b"\xff\xd8focus")
+            result = await task
+            assert result["success"] and result["image"] == b"\xff\xd8focus"
+        finally:
+            await gw.stop()
+
+    asyncio.run(scenario())

@@ -51,6 +51,8 @@ _CAPTURE_KEYS = {
     "crop_y",
     "crop_w",
     "crop_h",
+    "focus_x",
+    "focus_y",
     "timeout",
 }
 

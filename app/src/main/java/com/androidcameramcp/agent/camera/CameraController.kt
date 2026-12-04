@@ -5,8 +5,10 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageFormat
 import android.graphics.Matrix
+import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.TotalCaptureResult
 import android.os.Build
 import android.os.SystemClock
 import android.util.Size
@@ -14,6 +16,7 @@ import android.view.OrientationEventListener
 import android.view.Surface
 import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
@@ -26,12 +29,16 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.SurfaceOrientedMeteringPointFactory
+import androidx.camera.core.TorchState
+import androidx.camera.core.UseCase
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.concurrent.futures.await
 import androidx.lifecycle.LifecycleOwner
 import com.androidcameramcp.agent.log.TraceLog
+import com.androidcameramcp.agent.vision.NormPoint
+import com.androidcameramcp.agent.vision.RoiMapper
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -71,7 +78,20 @@ data class CameraCaps(
     val focalLengthsMm: List<Float>,
     val maxJpegWidth: Int,
     val maxJpegHeight: Int,
+    /** MANUAL_SENSOR with ISO and exposure-time ranges: manual ISO / shutter. */
+    val manualExposure: Boolean = false,
+    val isoMin: Int = 0,
+    val isoMax: Int = 0,
+    val exposureTimeMinNs: Long = 0,
+    val exposureTimeMaxNs: Long = 0,
+    val aeLock: Boolean = false,
+    val awbLock: Boolean = false,
+    val antibandingModes: List<String> = emptyList(),
+    /** Number of AF regions; > 0 means focus can be placed on a point. */
+    val afRegions: Int = 0,
 ) {
+    val focusPoint: Boolean get() = autofocus && afRegions > 0
+
     val controls: List<String>
         get() = buildList {
             if (zoomMax > zoomMin) add("zoom")
@@ -80,8 +100,13 @@ data class CameraCaps(
                 add("flash")
             }
             if (autofocus) add("autofocus")
+            if (focusPoint) add("focus_point")
             if (manualFocus) add("manual_focus")
             if (exposureMax > exposureMin) add("exposure")
+            if (manualExposure) add("manual_exposure")
+            if (aeLock) add("ae_lock")
+            if (awbLock) add("awb_lock")
+            if (antibandingModes.size > 1) add("antibanding")
         }
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -99,8 +124,34 @@ data class CameraCaps(
         put("focal_lengths_mm", JSONArray(focalLengthsMm.map { it.toDouble() }))
         put("max_jpeg_width", maxJpegWidth)
         put("max_jpeg_height", maxJpegHeight)
+        put("focus_point", focusPoint)
+        put("manual_exposure", manualExposure)
+        if (manualExposure) {
+            put("iso_range", isoRangeJson())
+            put("exposure_time_range_ns", exposureTimeRangeJson())
+        }
+        put("ae_lock", aeLock)
+        put("awb_lock", awbLock)
+        put("antibanding_modes", JSONArray(antibandingModes))
     }
+
+    fun isoRangeJson(): JSONObject = JSONObject().put("min", isoMin).put("max", isoMax)
+
+    fun exposureTimeRangeJson(): JSONObject =
+        JSONObject().put("min", exposureTimeMinNs).put("max", exposureTimeMaxNs)
 }
+
+/** Requested change to exposure-related settings; null fields are left as they are. */
+data class ExposureRequest(
+    /** auto | manual. Omitted with iso or exposure time set means manual. */
+    val mode: String? = null,
+    val iso: Int? = null,
+    val exposureTimeNs: Long? = null,
+    val aeLock: Boolean? = null,
+    val awbLock: Boolean? = null,
+    /** off | 50hz | 60hz | auto */
+    val antibanding: String? = null,
+)
 
 /**
  * CameraX wrapper with per-camera capability discovery and controls.
@@ -145,6 +196,51 @@ class CameraController(
 
     /** True when the active camera delivers live frames (preview_frame / stream). */
     val previewFramesAvailable: Boolean get() = imageAnalysis != null
+
+    /**
+     * Camera2 request options this app sets on top of CameraX. They are kept
+     * here and always applied together, so changing exposure does not drop a
+     * manual focus distance (and the other way round).
+     */
+    private data class SensorOptions(
+        val focusDiopters: Float? = null,
+        val iso: Int? = null,
+        val exposureTimeNs: Long? = null,
+        val aeLock: Boolean = false,
+        val awbLock: Boolean = false,
+        val antibanding: Int? = null,
+    ) {
+        val manualExposure: Boolean get() = iso != null && exposureTimeNs != null
+        fun isEmpty(): Boolean = this == SensorOptions()
+    }
+
+    // Control state; touched from the main thread only (like all control calls).
+    private var sensorOptions = SensorOptions()
+    private var sensorOptionsCameraId: String? = null
+    private var focusMode = "continuous"
+    private var focusPoint: NormPoint? = null
+    private var focusDistance: Float? = null
+
+    // Last values the camera reported for a frame (auto or manual).
+    @Volatile private var measuredIso: Int? = null
+    @Volatile private var measuredExposureNs: Long? = null
+    @Volatile private var measuredFocusDiopters: Float? = null
+    @Volatile private var measuredAeState: Int? = null
+    @Volatile private var measuredAfState: Int? = null
+
+    private val resultCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult,
+        ) {
+            result.get(android.hardware.camera2.CaptureResult.SENSOR_SENSITIVITY)?.let { measuredIso = it }
+            result.get(android.hardware.camera2.CaptureResult.SENSOR_EXPOSURE_TIME)?.let { measuredExposureNs = it }
+            result.get(android.hardware.camera2.CaptureResult.LENS_FOCUS_DISTANCE)?.let { measuredFocusDiopters = it }
+            result.get(android.hardware.camera2.CaptureResult.CONTROL_AE_STATE)?.let { measuredAeState = it }
+            result.get(android.hardware.camera2.CaptureResult.CONTROL_AF_STATE)?.let { measuredAfState = it }
+        }
+    }
 
     /**
      * Normalized crop rectangle in upright image coordinates (0..1).
@@ -294,13 +390,14 @@ class CameraController(
         imageCapture = null
         imageAnalysis = null
 
-        val ic = ImageCapture.Builder()
+        val icBuilder = ImageCapture.Builder()
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
             .setJpegQuality(95)
             .setFlashMode(if (info.hasFlashUnit()) flashMode else ImageCapture.FLASH_MODE_OFF)
             .setTargetRotation(targetRotation)
-            .build()
-        val ia = ImageAnalysis.Builder()
+        Camera2Interop.Extender(icBuilder).setSessionCaptureCallback(resultCallback)
+        val ic = icBuilder.build()
+        val iaBuilder = ImageAnalysis.Builder()
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .setResolutionSelector(
                 ResolutionSelector.Builder()
@@ -313,7 +410,8 @@ class CameraController(
                     .build()
             )
             .setTargetRotation(targetRotation)
-            .build()
+        Camera2Interop.Extender(iaBuilder).setSessionCaptureCallback(resultCallback)
+        val ia = iaBuilder.build()
         val selector = CameraSelector.Builder()
             .addCameraFilter { infos -> infos.filter { idOf(it) == id } }
             .build()
@@ -344,6 +442,7 @@ class CameraController(
         camera = cam
         imageCapture = ic
         activeCameraId = id
+        restoreSensorOptions(cam, id)
         val res = imageAnalysis?.resolutionInfo?.resolution
         TraceLog.i(
             tag,
@@ -395,6 +494,10 @@ class CameraController(
                 val a = active.toJson()
                 put("zoom_range", a.get("zoom_range"))
                 put("exposure_compensation_range", a.get("exposure_compensation_range"))
+                if (active.manualExposure) {
+                    put("iso_range", active.isoRangeJson())
+                    put("exposure_time_range_ns", active.exposureTimeRangeJson())
+                }
                 put("max_jpeg_width", active.maxJpegWidth)
                 put("max_jpeg_height", active.maxJpegHeight)
             }
@@ -439,6 +542,10 @@ class CameraController(
         val maxSize = ch(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             ?.getOutputSizes(ImageFormat.JPEG)
             ?.maxByOrNull { it.width.toLong() * it.height }
+        val isoRange = ch(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+        val exposureTimeRange = ch(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+        val manualExposure = isoRange != null && exposureTimeRange != null &&
+            reqCaps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
 
         return CameraCaps(
             id = c2.cameraId,
@@ -455,6 +562,18 @@ class CameraController(
             focalLengthsMm = ch(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.toList().orEmpty(),
             maxJpegWidth = maxSize?.width ?: 0,
             maxJpegHeight = maxSize?.height ?: 0,
+            manualExposure = manualExposure,
+            isoMin = isoRange?.lower ?: 0,
+            isoMax = isoRange?.upper ?: 0,
+            exposureTimeMinNs = exposureTimeRange?.lower ?: 0L,
+            exposureTimeMaxNs = exposureTimeRange?.upper ?: 0L,
+            aeLock = ch(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) ?: false,
+            awbLock = ch(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) ?: false,
+            antibandingModes = ch(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES)
+                ?.toList()
+                ?.mapNotNull { SensorFormat.antibandingName(it) }
+                .orEmpty(),
+            afRegions = ch(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0,
         )
     }
 
@@ -506,30 +625,56 @@ class CameraController(
 
     /**
      * continuous: default CameraX continuous AF.
-     * auto: one AF scan at the center.
+     * auto: one AF scan at the center, or at [point] (upright 0..1 coords).
+     *   With a point, exposure is metered there too and the focus is held
+     *   until the next setFocus call (good for a fixed bench rig).
      * manual: fixed focus. distance 0.0 = infinity ... 1.0 = closest focus distance.
      */
-    suspend fun setFocus(mode: String, distance: Float?): JSONObject {
+    suspend fun setFocus(mode: String, distance: Float?, point: NormPoint? = null): JSONObject {
         val cam = requireCamera()
         val caps = describe(cam.cameraInfo)
-        val c2 = Camera2CameraControl.from(cam.cameraControl)
         return when (mode.lowercase()) {
             "continuous" -> {
-                c2.clearCaptureRequestOptions().awaitSafely()
+                sensorOptions = sensorOptions.copy(focusDiopters = null)
+                applySensorOptions(cam)
                 cam.cameraControl.cancelFocusAndMetering().awaitSafely()
+                focusMode = "continuous"
+                focusPoint = null
+                focusDistance = null
                 JSONObject().put("mode", "continuous")
             }
             "auto" -> {
                 if (!caps.autofocus) {
                     throw CameraOpException(UNSUPPORTED_CONTROL, "Camera ${caps.id} has no autofocus")
                 }
-                c2.clearCaptureRequestOptions().awaitSafely()
-                val point = SurfaceOrientedMeteringPointFactory(1f, 1f).createPoint(0.5f, 0.5f)
-                val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF)
-                    .setAutoCancelDuration(5, TimeUnit.SECONDS)
-                    .build()
+                if (point != null && !caps.focusPoint) {
+                    throw CameraOpException(UNSUPPORTED_CONTROL, "Camera ${caps.id} cannot focus on a chosen point")
+                }
+                sensorOptions = sensorOptions.copy(focusDiopters = null)
+                applySensorOptions(cam)
+                val action = if (point == null) {
+                    val center = SurfaceOrientedMeteringPointFactory(1f, 1f).createPoint(0.5f, 0.5f)
+                    FocusMeteringAction.Builder(center, FocusMeteringAction.FLAG_AF)
+                        .setAutoCancelDuration(5, TimeUnit.SECONDS)
+                        .build()
+                } else {
+                    FocusMeteringAction.Builder(
+                        meteringPoint(cam, point),
+                        FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE,
+                    ).disableAutoCancel().build()
+                }
                 val result = cam.cameraControl.startFocusAndMetering(action).awaitSafely(5_000)
-                JSONObject().put("mode", "auto").put("focused", result?.isFocusSuccessful ?: false)
+                focusMode = "auto"
+                focusPoint = point
+                focusDistance = null
+                JSONObject().apply {
+                    put("mode", "auto")
+                    put("focused", result?.isFocusSuccessful ?: false)
+                    if (point != null) {
+                        put("point", pointJson(point))
+                        put("held", true)
+                    }
+                }
             }
             "manual" -> {
                 if (!caps.manualFocus) {
@@ -538,23 +683,203 @@ class CameraController(
                         "Camera ${caps.id} does not support manual focus distance",
                     )
                 }
-                val d = distance
+                val d = distance?.coerceIn(0f, 1f)
                     ?: throw CameraOpException(INVALID_ARGUMENT, "manual focus needs distance 0.0-1.0")
-                val diopters = d.coerceIn(0f, 1f) * caps.minFocusDiopters
-                c2.setCaptureRequestOptions(
-                    CaptureRequestOptions.Builder()
-                        .setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
-                        .setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, diopters)
-                        .build()
-                ).awaitSafely()
+                val diopters = d * caps.minFocusDiopters
+                cam.cameraControl.cancelFocusAndMetering().awaitSafely()
+                sensorOptions = sensorOptions.copy(focusDiopters = diopters)
+                applySensorOptions(cam)
+                focusMode = "manual"
+                focusPoint = null
+                focusDistance = d
                 JSONObject()
                     .put("mode", "manual")
-                    .put("distance", d.coerceIn(0f, 1f).toDouble())
+                    .put("distance", d.toDouble())
                     .put("diopters", diopters.toDouble())
             }
             else -> throw CameraOpException(INVALID_ARGUMENT, "focus mode must be continuous | auto | manual")
         }
     }
+
+    /** Metering point for an upright 0..1 point, relative to a bound use case's buffer. */
+    private fun meteringPoint(cam: Camera, point: NormPoint): androidx.camera.core.MeteringPoint {
+        val rotation = cam.cameraInfo.getSensorRotationDegrees(targetRotation)
+        val p = RoiMapper.uprightToBuffer(point, rotation)
+        val useCase: UseCase? = imageAnalysis ?: imageCapture
+        val factory = if (useCase != null) {
+            SurfaceOrientedMeteringPointFactory(1f, 1f, useCase)
+        } else {
+            SurfaceOrientedMeteringPointFactory(1f, 1f)
+        }
+        return factory.createPoint(p.x, p.y)
+    }
+
+    /**
+     * Manual ISO / shutter, AE / AWB lock and anti-banding. Fields left null in
+     * [req] keep their current value. A manual exposure with only one of ISO or
+     * shutter given takes the other from the last frame the camera reported.
+     */
+    suspend fun configureExposure(req: ExposureRequest): JSONObject {
+        val cam = requireCamera()
+        val caps = describe(cam.cameraInfo)
+        val mode = req.mode?.trim()?.lowercase()
+        if (mode != null && mode != "auto" && mode != "manual") {
+            throw CameraOpException(INVALID_ARGUMENT, "exposure mode must be auto | manual")
+        }
+        val sensorValues = req.iso != null || req.exposureTimeNs != null
+        if (mode == "auto" && sensorValues) {
+            throw CameraOpException(INVALID_ARGUMENT, "iso / exposure time need mode manual")
+        }
+        var o = sensorOptions
+        if (mode == "manual" || (mode == null && sensorValues)) {
+            if (!caps.manualExposure) {
+                throw CameraOpException(
+                    UNSUPPORTED_CONTROL,
+                    "Camera ${caps.id} does not support manual exposure (ISO / shutter)",
+                )
+            }
+            val iso = (req.iso ?: o.iso ?: measuredIso ?: DEFAULT_ISO).coerceIn(caps.isoMin, caps.isoMax)
+            val timeNs = (req.exposureTimeNs ?: o.exposureTimeNs ?: measuredExposureNs ?: DEFAULT_EXPOSURE_NS)
+                .coerceIn(caps.exposureTimeMinNs, caps.exposureTimeMaxNs)
+            o = o.copy(iso = iso, exposureTimeNs = timeNs)
+        } else if (mode == "auto") {
+            o = o.copy(iso = null, exposureTimeNs = null)
+        }
+        req.aeLock?.let { lock ->
+            if (lock && !caps.aeLock) throw CameraOpException(UNSUPPORTED_CONTROL, "Camera ${caps.id} has no AE lock")
+            o = o.copy(aeLock = lock)
+        }
+        req.awbLock?.let { lock ->
+            if (lock && !caps.awbLock) throw CameraOpException(UNSUPPORTED_CONTROL, "Camera ${caps.id} has no AWB lock")
+            o = o.copy(awbLock = lock)
+        }
+        req.antibanding?.let { name ->
+            val value = SensorFormat.antibandingMode(name)
+                ?: throw CameraOpException(INVALID_ARGUMENT, "antibanding must be off | 50hz | 60hz | auto")
+            val canonical = SensorFormat.antibandingName(value) ?: name
+            if (canonical !in caps.antibandingModes) {
+                throw CameraOpException(
+                    UNSUPPORTED_CONTROL,
+                    "Camera ${caps.id} supports antibanding ${caps.antibandingModes}, not $canonical",
+                )
+            }
+            o = o.copy(antibanding = value)
+        }
+        sensorOptions = o
+        applySensorOptions(cam)
+        return exposureJson()
+    }
+
+    /** Push [sensorOptions] to the camera as one set of Camera2 request options. */
+    private suspend fun applySensorOptions(cam: Camera) {
+        val c2 = Camera2CameraControl.from(cam.cameraControl)
+        sensorOptionsCameraId = activeCameraId
+        if (sensorOptions.isEmpty()) {
+            c2.clearCaptureRequestOptions().awaitSafely()
+        } else {
+            c2.setCaptureRequestOptions(buildRequestOptions(sensorOptions)).awaitSafely()
+        }
+    }
+
+    private fun buildRequestOptions(o: SensorOptions): CaptureRequestOptions {
+        val b = CaptureRequestOptions.Builder()
+        o.focusDiopters?.let {
+            b.setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+            b.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, it)
+        }
+        if (o.iso != null && o.exposureTimeNs != null) {
+            b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+            b.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, o.iso)
+            b.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, o.exposureTimeNs)
+        }
+        if (o.aeLock) b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, true)
+        if (o.awbLock) b.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_LOCK, true)
+        o.antibanding?.let { b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, it) }
+        return b.build()
+    }
+
+    /**
+     * After a (re)bind: a new camera starts from automatic settings; the same
+     * camera reopened after an error gets its manual settings back.
+     */
+    private fun restoreSensorOptions(cam: Camera, id: String) {
+        if (id != sensorOptionsCameraId) {
+            sensorOptions = SensorOptions()
+            focusMode = "continuous"
+            focusPoint = null
+            focusDistance = null
+            measuredIso = null
+            measuredExposureNs = null
+            measuredFocusDiopters = null
+            measuredAeState = null
+            measuredAfState = null
+            sensorOptionsCameraId = id
+            return
+        }
+        // A held focus point does not survive a rebind; CameraX is back to continuous AF.
+        if (focusMode == "auto") {
+            focusMode = "continuous"
+            focusPoint = null
+        }
+        if (!sensorOptions.isEmpty()) {
+            Camera2CameraControl.from(cam.cameraControl).setCaptureRequestOptions(buildRequestOptions(sensorOptions))
+            TraceLog.i(tag, "Camera $id reopened; manual focus/exposure settings restored")
+        }
+    }
+
+    fun exposureJson(): JSONObject = JSONObject().apply {
+        val o = sensorOptions
+        put("mode", if (o.manualExposure) "manual" else "auto")
+        put("exposure_compensation", camera?.cameraInfo?.exposureState?.exposureCompensationIndex ?: 0)
+        if (o.manualExposure) {
+            put("iso", o.iso)
+            put("exposure_time_ns", o.exposureTimeNs)
+            put("shutter", SensorFormat.shutterLabel(o.exposureTimeNs ?: 0L))
+        }
+        put("ae_lock", o.aeLock)
+        put("awb_lock", o.awbLock)
+        put("antibanding", o.antibanding?.let { SensorFormat.antibandingName(it) } ?: "default")
+    }
+
+    /** Current control settings plus what the sensor last reported, for get_status. */
+    fun settingsJson(): JSONObject = JSONObject().apply {
+        val info = camera?.cameraInfo
+        put("camera_id", activeCameraId ?: JSONObject.NULL)
+        put("zoom_ratio", info?.zoomState?.value?.zoomRatio?.toDouble() ?: JSONObject.NULL)
+        put("torch", info?.torchState?.value == TorchState.ON)
+        put(
+            "flash_mode",
+            when (flashMode) {
+                ImageCapture.FLASH_MODE_ON -> "on"
+                ImageCapture.FLASH_MODE_AUTO -> "auto"
+                else -> "off"
+            },
+        )
+        put(
+            "focus",
+            JSONObject().apply {
+                put("mode", focusMode)
+                focusDistance?.let { put("distance", it.toDouble()) }
+                focusPoint?.let { put("point", pointJson(it)) }
+            },
+        )
+        put("exposure", exposureJson())
+        put(
+            "measured",
+            JSONObject().apply {
+                measuredIso?.let { put("iso", it) }
+                measuredExposureNs?.let {
+                    put("exposure_time_ns", it)
+                    put("shutter", SensorFormat.shutterLabel(it))
+                }
+                measuredFocusDiopters?.let { put("focus_diopters", it.toDouble()) }
+                measuredAeState?.let { put("ae_state", SensorFormat.aeStateName(it)) }
+                measuredAfState?.let { put("af_state", SensorFormat.afStateName(it)) }
+            },
+        )
+    }
+
+    private fun pointJson(p: NormPoint) = JSONObject().put("x", p.x.toDouble()).put("y", p.y.toDouble())
 
     /** @return the exposure compensation index actually applied. */
     suspend fun setExposure(steps: Int): Int {
@@ -894,5 +1219,9 @@ class CameraController(
         const val CAPTURE_TIMEOUT_MS = 20_000L
         const val FRAME_TIMEOUT_MS = 4_000L
         private val ANALYSIS_SIZE = Size(1280, 960)
+
+        /** Starting values for manual exposure when nothing was measured yet. */
+        private const val DEFAULT_ISO = 100
+        private const val DEFAULT_EXPOSURE_NS = 16_666_667L // 1/60 s
     }
 }

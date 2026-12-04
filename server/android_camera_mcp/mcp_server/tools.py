@@ -62,6 +62,14 @@ Workflow:
 6. On DEVICE_OFFLINE, REQUEST_TIMEOUT or GATEWAY_UNAVAILABLE: wait a few
    seconds and call camera_list before retrying once. Do not loop.
 7. Controls not listed for the active camera return UNSUPPORTED_CONTROL.
+9. LEDs, LCD/OLED screens and instruments: auto exposure blows out bright
+   LEDs and screens flicker. If the camera lists manual_exposure, use
+   camera_set_exposure(iso=100, exposure_time_ms=2..10) for LEDs and
+   antibanding="50hz"/"60hz" (mains frequency) against flicker; camera_status
+   shows what auto exposure chose under settings.measured. To read one
+   component, focus on it: camera_set_focus(x=..., y=...) (focus_point) or
+   focus_x/focus_y on camera_capture. Return with mode="auto" /
+   camera_set_focus("continuous").
 """
 
 
@@ -173,6 +181,29 @@ def create_mcp_server(backend: Any) -> FastMCP:
         _trace(tool, device_id, t0, result)
         return result
 
+    async def _missing_controls(device_id: str, needed: List[str]) -> Optional[str]:
+        """Error text when the active camera does not report every control in
+        `needed`, else None. Older app versions ignore parameters they do not
+        know, so this is checked here instead of trusting a silent success.
+        Unknown or offline devices pass; the command itself reports that."""
+        if not needed:
+            return None
+        try:
+            info = await backend.get_device(device_id)
+        except Exception:
+            return None
+        if not info:
+            return None
+        controls = (info.get("capabilities") or {}).get("controls") or []
+        missing = [c for c in needed if c not in controls]
+        if not missing:
+            return None
+        return (
+            f"[UNSUPPORTED_CONTROL] Active camera {info.get('camera_id')} does not report "
+            f"{', '.join(missing)} (controls: {controls}). Update the phone app or pick "
+            "another camera with camera_select_lens."
+        )
+
     async def _image_call(tool: str, device_id: str, label: str, coro: Any) -> list:
         t0 = time.monotonic()
         try:
@@ -275,6 +306,8 @@ def create_mcp_server(backend: Any) -> FastMCP:
         crop_y: Optional[float] = None,
         crop_w: Optional[float] = None,
         crop_h: Optional[float] = None,
+        focus_x: Optional[float] = None,
+        focus_y: Optional[float] = None,
     ) -> list:
         """Capture a JPEG still, optionally cropped on the phone, and return it.
 
@@ -295,7 +328,16 @@ def create_mcp_server(backend: Any) -> FastMCP:
         max_dimension applies to the cropped region. Typical workflow:
         camera_preview → decide ROI → camera_capture(crop_*, max_dimension=1600).
         Combine with zoom_ratio for optical/digital zoom into the scene first.
+        focus_x/focus_y: focus and meter on this point (0..1, same upright
+        coords as crop_*) before the shot; the focus is then held there. Needs
+        focus_point in the camera's controls.
         """
+        if focus_x is not None or focus_y is not None:
+            if focus_x is None or focus_y is None:
+                return [TextContent(type="text", text="Capture failed: [INVALID_ARGUMENT] focus_x and focus_y must be set together")]
+            missing = await _missing_controls(device_id, ["focus_point"])
+            if missing:
+                return [TextContent(type="text", text=f"Capture failed: {missing}")]
         return await _image_call(
             "camera_capture",
             device_id,
@@ -317,6 +359,8 @@ def create_mcp_server(backend: Any) -> FastMCP:
                 crop_y=crop_y,
                 crop_w=crop_w,
                 crop_h=crop_h,
+                focus_x=focus_x,
+                focus_y=focus_y,
             ),
         )
 
@@ -566,11 +610,17 @@ def create_mcp_server(backend: Any) -> FastMCP:
         device_id: str,
         mode: str = "continuous",
         distance: Optional[float] = None,
+        x: Optional[float] = None,
+        y: Optional[float] = None,
     ) -> str:
         """Set focus mode.
 
         continuous: camera keeps focusing on its own (default).
-        auto: run one autofocus scan at the image center now.
+        auto: run one autofocus scan now — at the image center, or at x/y.
+        x, y: point to focus and meter on (0..1, upright coords as in crop_*),
+        e.g. a chip, LED or display. The focus is held there until the next
+        camera_set_focus call. Implies mode=auto. Needs focus_point in the
+        camera's controls.
         manual: fixed focus; distance 0.0 = infinity (far) ... 1.0 = closest
         focus distance. Only works if camera_info shows manual_focus=true for
         the active camera; otherwise UNSUPPORTED_CONTROL is returned.
@@ -579,6 +629,17 @@ def create_mcp_server(backend: Any) -> FastMCP:
         if mode not in ("continuous", "auto", "manual"):
             return "Invalid mode. Use: continuous | auto | manual"
         params: Dict[str, Any] = {"mode": mode}
+        if x is not None or y is not None:
+            if x is None or y is None:
+                return "Failed: [INVALID_ARGUMENT] x and y must be set together"
+            if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+                return "Failed: [INVALID_ARGUMENT] x and y must be in [0,1]"
+            if mode == "manual":
+                return "Failed: [INVALID_ARGUMENT] x/y focus on a point; use mode=auto (or omit mode)"
+            missing = await _missing_controls(device_id, ["focus_point"])
+            if missing:
+                return f"Failed: {missing}"
+            params.update({"mode": "auto", "x": float(x), "y": float(y)})
         if mode == "manual":
             if distance is None:
                 return "Manual focus needs distance (0.0 = infinity ... 1.0 = closest)"
@@ -594,20 +655,90 @@ def create_mcp_server(backend: Any) -> FastMCP:
     async def camera_set_exposure(
         device_id: str,
         exposure_compensation: Optional[int] = None,
+        mode: Optional[str] = None,
+        iso: Optional[int] = None,
+        exposure_time_ms: Optional[float] = None,
+        ae_lock: Optional[bool] = None,
+        awb_lock: Optional[bool] = None,
+        antibanding: Optional[str] = None,
     ) -> str:
-        """Set exposure compensation in EV steps (range in camera_info), or omit
-        the value to return to 0 (plain auto exposure)."""
+        """Exposure settings for the active camera. Settings stay until changed.
+
+        With only exposure_compensation (or no arguments): EV steps within
+        exposure_compensation_range; omitting it returns to 0.
+        Manual exposure (needs manual_exposure in the camera's controls):
+          iso and/or exposure_time_ms (ranges in camera_info iso_range /
+          exposure_time_range_ns). Giving only one keeps the other at the
+          last value the camera used. mode="auto" returns to auto exposure.
+          Typical LED / screen reading: iso=100, exposure_time_ms=2..10.
+        ae_lock / awb_lock: freeze auto exposure / white balance (needs
+          ae_lock / awb_lock in controls) so readings stay comparable.
+        antibanding: off | 50hz | 60hz | auto — match the mains frequency to
+          stop LED lighting and screens from banding or flickering.
+        Other settings are left as they are.
+        """
         params: Dict[str, Any] = {}
+        needed: List[str] = []
         if exposure_compensation is not None:
             params["exposure_compensation"] = exposure_compensation
+        if mode is not None:
+            mode = mode.lower().strip()
+            if mode not in ("auto", "manual"):
+                return "Failed: [INVALID_ARGUMENT] mode must be auto | manual"
+            params["mode"] = mode
+        if iso is not None or exposure_time_ms is not None:
+            if mode == "auto":
+                return "Failed: [INVALID_ARGUMENT] iso / exposure_time_ms need manual mode"
+            if iso is not None:
+                if iso <= 0:
+                    return "Failed: [INVALID_ARGUMENT] iso must be positive"
+                params["iso"] = int(iso)
+            if exposure_time_ms is not None:
+                if exposure_time_ms <= 0:
+                    return "Failed: [INVALID_ARGUMENT] exposure_time_ms must be positive"
+                params["exposure_time_ns"] = int(round(exposure_time_ms * 1_000_000))
+        if mode == "manual" or "iso" in params or "exposure_time_ns" in params:
+            needed.append("manual_exposure")
+        if ae_lock is not None:
+            params["ae_lock"] = bool(ae_lock)
+            if ae_lock:
+                needed.append("ae_lock")
+        if awb_lock is not None:
+            params["awb_lock"] = bool(awb_lock)
+            if awb_lock:
+                needed.append("awb_lock")
+        if antibanding is not None:
+            antibanding = antibanding.lower().strip()
+            if antibanding not in ("off", "50hz", "60hz", "auto"):
+                return "Failed: [INVALID_ARGUMENT] antibanding must be off | 50hz | 60hz | auto"
+            params["antibanding"] = antibanding
+            needed.append("antibanding")
+        missing = await _missing_controls(device_id, needed)
+        if missing:
+            return f"Failed: {missing}"
         result = await _control("camera_set_exposure", device_id, "set_exposure", params)
-        if result.get("success"):
-            data = result.get("data") or {}
+        if not result.get("success"):
+            return f"Failed: {_err_text(result)}"
+        data = result.get("data") or {}
+        if "mode" not in data:
             return (
                 f"Exposure compensation set to {data.get('exposure_compensation')}"
                 f"{_timing_text(result)}"
             )
-        return f"Failed: {_err_text(result)}"
+        if data.get("mode") == "manual":
+            ns = data.get("exposure_time_ns") or 0
+            text = (
+                f"Exposure: manual ISO {data.get('iso')}, {data.get('shutter')} "
+                f"({ns / 1_000_000:.3g} ms)"
+            )
+        else:
+            text = f"Exposure: auto, EV {data.get('exposure_compensation')}"
+        text += (
+            f", AE lock {'on' if data.get('ae_lock') else 'off'}"
+            f", AWB lock {'on' if data.get('awb_lock') else 'off'}"
+            f", antibanding {data.get('antibanding')}"
+        )
+        return text + _timing_text(result)
 
     @mcp.tool()
     async def camera_select_lens(device_id: str, camera_id: str) -> str:

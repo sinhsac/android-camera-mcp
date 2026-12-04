@@ -667,6 +667,8 @@ class GatewayServer:
         crop_y: Optional[float] = None,
         crop_w: Optional[float] = None,
         crop_h: Optional[float] = None,
+        focus_x: Optional[float] = None,
+        focus_y: Optional[float] = None,
         timeout: float = 45.0,
     ) -> Dict[str, Any]:
         """Capture a still. width/height/max_dimension are an upper bound; the
@@ -678,6 +680,9 @@ class GatewayServer:
         crop_*: optional normalized ROI (0..1, upright coords). Cropped on the
         phone before JPEG encode so only the region is transferred. When set,
         max_dimension applies to the cropped region.
+
+        focus_x/focus_y: optional normalized point (0..1, upright coords) to
+        focus and meter on before the shot. Both must be set together.
         """
         params: Dict[str, Any] = {"quality": max(1, min(100, int(jpeg_quality)))}
         for name, value in (("width", width), ("height", height)):
@@ -721,6 +726,18 @@ class GatewayServer:
                         "crop_x, crop_y, crop_w, crop_h must all be set together",
                     )
                 params[k] = float(v)
+        if focus_x is not None or focus_y is not None:
+            if focus_x is None or focus_y is None:
+                return error_result(
+                    ErrorCodes.INVALID_ARGUMENT, "focus_x and focus_y must be set together"
+                )
+            fx, fy = float(focus_x), float(focus_y)
+            if not (0.0 <= fx <= 1.0 and 0.0 <= fy <= 1.0):
+                return error_result(
+                    ErrorCodes.INVALID_ARGUMENT, "focus_x / focus_y must be in [0,1]"
+                )
+            params["focus_x"] = fx
+            params["focus_y"] = fy
 
         return await self.send_command(
             device_id, "capture", params=params, timeout=timeout, was_capture=True

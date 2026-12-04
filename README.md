@@ -178,7 +178,7 @@ The MCP server exposes **15 tools** via `FastMCP`:
 | **Discovery** | `camera_info` | Inspect per-camera capabilities (zoom/EV ranges, flash, manual focus), features, queue and pending commands | `device_id` |
 | **Discovery** | `camera_status` | Live phone state: idle/capturing/streaming, battery, temperature, thermal status, uptime | `device_id` |
 | **Analysis** | `camera_analyze` | Offline on-device ML Kit OCR, QR/barcodes, and exposure/focus hints (compact JSON + normalized crop boxes, no large JPEG by default) | `device_id`, `max_dimension`, `still`, `include_image`, `ocr`, `barcodes`, `stats`, `crop_x/y/w/h` |
-| **Capture** | `camera_capture` | Capture an upright JPEG still (`1600px` long edge default; `0` = full sensor) with presets and phone-side ROI crop | `device_id`, `camera_id`, `max_dimension`, `width`, `height`, `jpeg_quality`, `zoom_ratio`, `torch`, `flash_mode`, `focus_mode`, `exposure_compensation`, `preset`, `crop_x/y/w/h` |
+| **Capture** | `camera_capture` | Capture an upright JPEG still (`1600px` long edge default; `0` = full sensor) with presets and phone-side ROI crop | `device_id`, `camera_id`, `max_dimension`, `width`, `height`, `jpeg_quality`, `zoom_ratio`, `torch`, `flash_mode`, `focus_mode`, `exposure_compensation`, `preset`, `crop_x/y/w/h`, `focus_x/y` |
 | **Capture** | `camera_preview` | Fast low-resolution frame from the live feed (`640px` default) with optional ROI crop for framing checks | `device_id`, `max_dimension`, `jpeg_quality`, `crop_x/y/w/h` |
 | **Stream** | `camera_stream_start` | Start a temporary low-FPS stream with duration and idle auto-stop | `device_id`, `fps`, `max_dimension`, `jpeg_quality`, `duration_s`, `idle_timeout_s` |
 | **Stream** | `camera_stream_frame` | Newest stream frame; optionally wait for one newer than `after_sequence` | `device_id`, `after_sequence`, `wait_s` |
@@ -186,8 +186,8 @@ The MCP server exposes **15 tools** via `FastMCP`:
 | **Controls** | `camera_set_zoom` | Set zoom ratio on the active camera (clamped to supported bounds, including ultra-wide `<1.0x`) | `device_id`, `zoom_ratio` |
 | **Controls** | `camera_set_torch` | Toggle continuous flashlight/torch on or off | `device_id`, `enabled` |
 | **Controls** | `camera_set_flash` | Set flash mode for subsequent captures | `device_id`, `mode` (`off` \| `auto` \| `on`) |
-| **Controls** | `camera_set_focus` | Configure `continuous` AF, one-shot `auto` AF, or `manual` focus distance (`0.0–1.0`) | `device_id`, `mode`, `distance` |
-| **Controls** | `camera_set_exposure` | Set EV compensation steps or omit to reset to auto exposure (`0`) | `device_id`, `exposure_compensation` |
+| **Controls** | `camera_set_focus` | Configure `continuous` AF, one-shot `auto` AF (at the centre or a chosen point), or `manual` focus distance (`0.0–1.0`) | `device_id`, `mode`, `distance`, `x`, `y` |
+| **Controls** | `camera_set_exposure` | EV compensation, manual ISO / shutter, AE / AWB lock and anti-banding (for LEDs, screens and instruments) | `device_id`, `exposure_compensation`, `mode`, `iso`, `exposure_time_ms`, `ae_lock`, `awb_lock`, `antibanding` |
 | **Controls** | `camera_select_lens` | Switch active camera/lens by `camera_id` and refresh capabilities | `device_id`, `camera_id` |
 
 ### CLI Reference

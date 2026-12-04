@@ -5,6 +5,8 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.graphics.BitmapFactory
 import com.androidcameramcp.agent.camera.CameraController
+import com.androidcameramcp.agent.camera.ExposureRequest
+import com.androidcameramcp.agent.vision.NormPoint
 import com.androidcameramcp.agent.vision.SceneAnalyzer
 import com.androidcameramcp.agent.camera.CameraOpException
 import com.androidcameramcp.agent.history.ActionHistory
@@ -197,6 +199,7 @@ class AgentCore(
                     add("analyze")
                     add("ocr")
                     add("barcode")
+                    add("settings")
                     if (camera.previewFramesAvailable) {
                         add("preview_frame")
                         add("stream")
@@ -419,12 +422,26 @@ class AgentCore(
         "set_focus" -> {
             val mode = params.optString("mode", "continuous")
             val distance = if (params.has("distance")) params.getDouble("distance").toFloat() else null
-            Reply(withCamera(timing) { camera.setFocus(mode, distance) })
+            val point = parsePoint(params, "x", "y")
+            Reply(withCamera(timing) { camera.setFocus(mode, distance, point) })
         }
         "set_exposure" -> {
-            val steps = params.optInt("exposure_compensation", 0)
-            val applied = withCamera(timing) { camera.setExposure(steps) }
-            Reply(JSONObject().put("exposure_compensation", applied))
+            val request = parseExposureRequest(params)
+            if (request == null) {
+                // EV only; an omitted value resets to 0 (plain auto exposure).
+                val steps = params.optInt("exposure_compensation", 0)
+                val applied = withCamera(timing) { camera.setExposure(steps) }
+                Reply(JSONObject().put("exposure_compensation", applied))
+            } else {
+                Reply(
+                    withCamera(timing) {
+                        if (params.has("exposure_compensation")) {
+                            camera.setExposure(params.getInt("exposure_compensation"))
+                        }
+                        camera.configureExposure(request)
+                    }
+                )
+            }
         }
         "select_camera" -> {
             val camId = params.optString("camera_id", "")
@@ -477,6 +494,7 @@ class AgentCore(
             val maxH = listOfNotNull(optPositiveInt(effective, "height"), maxDim).minOrNull()
             val wantedCamera = effective.optString("camera_id", "")
             val presetName = effective.optString("preset", "")
+            val focusPoint = parsePoint(effective, "focus_x", "focus_y")
 
             var cameraChanged = false
             val result = withCamera(timing) {
@@ -488,6 +506,7 @@ class AgentCore(
                 if (effective.has("torch")) camera.setTorch(effective.getBoolean("torch"))
                 if (effective.has("flash_mode")) camera.setFlashMode(effective.getString("flash_mode"))
                 if (effective.has("focus_mode")) camera.setFocus(effective.getString("focus_mode"), null)
+                if (focusPoint != null) camera.setFocus("auto", null, focusPoint)
                 if (effective.has("exposure_compensation")) {
                     camera.setExposure(effective.getInt("exposure_compensation"))
                 }
@@ -702,6 +721,43 @@ class AgentCore(
         put("preview_frames", camera.previewFramesAvailable)
         put("health", DeviceHealth.snapshot(context))
         put("stream", streamer.info() ?: JSONObject.NULL)
+        put("settings", camera.settingsJson())
+    }
+
+    /**
+     * Optional normalized point (upright 0..1) from two keys. Both or neither
+     * must be set.
+     */
+    private fun parsePoint(params: JSONObject, xKey: String, yKey: String): NormPoint? {
+        val hasX = params.has(xKey) && !params.isNull(xKey)
+        val hasY = params.has(yKey) && !params.isNull(yKey)
+        if (!hasX && !hasY) return null
+        if (hasX != hasY) throw invalid("$xKey and $yKey must be set together")
+        val x = params.getDouble(xKey)
+        val y = params.getDouble(yKey)
+        if (x.isNaN() || y.isNaN() || x !in 0.0..1.0 || y !in 0.0..1.0) {
+            throw invalid("$xKey / $yKey must be in [0,1]")
+        }
+        return NormPoint(x.toFloat(), y.toFloat())
+    }
+
+    /** Manual exposure / lock / anti-banding fields of set_exposure, or null if none is present. */
+    private fun parseExposureRequest(params: JSONObject): ExposureRequest? {
+        val keys = listOf("mode", "iso", "exposure_time_ns", "ae_lock", "awb_lock", "antibanding")
+        if (keys.none { params.has(it) && !params.isNull(it) }) return null
+        fun has(key: String) = params.has(key) && !params.isNull(key)
+        val iso = if (has("iso")) params.getInt("iso") else null
+        if (iso != null && iso <= 0) throw invalid("iso must be positive")
+        val timeNs = if (has("exposure_time_ns")) params.getLong("exposure_time_ns") else null
+        if (timeNs != null && timeNs <= 0) throw invalid("exposure_time_ns must be positive")
+        return ExposureRequest(
+            mode = if (has("mode")) params.getString("mode") else null,
+            iso = iso,
+            exposureTimeNs = timeNs,
+            aeLock = if (has("ae_lock")) params.getBoolean("ae_lock") else null,
+            awbLock = if (has("awb_lock")) params.getBoolean("awb_lock") else null,
+            antibanding = if (has("antibanding")) params.getString("antibanding") else null,
+        )
     }
 
     private fun optPositiveInt(params: JSONObject, key: String): Int? {
@@ -821,8 +877,21 @@ class AgentCore(
             "set_zoom" -> "zoom ${"%.2f".format(data.optDouble("zoom_ratio", 1.0))}x"
             "set_torch" -> if (data.optBoolean("enabled", false)) "torch ON" else "torch OFF"
             "set_flash" -> "flash ${data.optString("mode", "off")}"
-            "set_focus" -> data.optString("mode", "").takeIf { it.isNotEmpty() }?.let { "focus $it" }
-            "set_exposure" -> "EV ${data.optInt("exposure_compensation", 0)}"
+            "set_focus" -> data.optString("mode", "").takeIf { it.isNotEmpty() }?.let {
+                if (data.has("point")) "focus $it at point" else "focus $it"
+            }
+            "set_exposure" -> buildList {
+                if (data.optString("mode") == "manual") {
+                    add("ISO ${data.optInt("iso")} · ${data.optString("shutter")}")
+                } else {
+                    add("EV ${data.optInt("exposure_compensation", 0)}")
+                }
+                if (data.optBoolean("ae_lock", false)) add("AE lock")
+                if (data.optBoolean("awb_lock", false)) add("AWB lock")
+                data.optString("antibanding", "").takeIf { it.isNotEmpty() && it != "default" }?.let {
+                    add("antibanding $it")
+                }
+            }.joinToString(" · ")
             "select_camera" -> "camera ${data.optString("camera_id", "?")}"
             else -> null
         }

@@ -27,7 +27,7 @@ health, pending command count and last_seen.
 
 ### `camera_status`
 Input: `device_id`
-Asks the phone directly: state (idle / capturing / streaming), active camera, uptime, commands handled, live-frame support, battery, charging, temperature, thermal status and stream info.
+Asks the phone directly: state (idle / capturing / streaming), active camera, uptime, commands handled, live-frame support, battery, charging, temperature, thermal status, stream info and (app 0.6.0+) `settings`: zoom, torch, focus mode/point, exposure mode/ISO/shutter/locks/anti-banding, plus `measured` ISO, shutter and AF/AE state from the latest frame.
 
 ## Capture tools
 
@@ -42,6 +42,7 @@ Inputs:
 - `focus_mode` (`auto|continuous`), `exposure_compensation`
 - `preset` (`general|document|macro|low_light`): phone-side profile; explicit args win
 - `crop_x`, `crop_y`, `crop_w`, `crop_h` (0..1, upright): ROI cropped **on the phone** before upload; `max_dimension` then applies to that ROI
+- `focus_x`, `focus_y` (0..1, upright, same coords as `crop_*`): focus and meter on this point before the shot, then hold it (needs `focus_point`)
 
 Recommended framing workflow: `camera_preview` → pick ROI → `camera_capture(crop_*=..., max_dimension=1600)` (optionally with `zoom_ratio`).
 
@@ -101,9 +102,29 @@ All controls apply to the active camera. Unsupported ones return `UNSUPPORTED_CO
 | `camera_set_zoom` | Zoom ratio, clamped to `zoom_range` (may be < 1.0 on ultra-wide capable cameras) |
 | `camera_set_torch` | Continuous torch on/off |
 | `camera_set_flash` | Flash mode for later captures |
-| `camera_set_focus` | `continuous`, `auto` (one scan), or `manual` with `distance` 0.0 (infinity) – 1.0 (closest) |
-| `camera_set_exposure` | EV compensation steps; omit to reset to 0 |
+| `camera_set_focus` | `continuous`, `auto` (one scan), or `manual` with `distance` 0.0 (infinity) – 1.0 (closest); `x`, `y` (0..1) focus and meter on a point and hold it (needs `focus_point`) |
+| `camera_set_exposure` | EV compensation steps (omit everything to reset to 0); manual `iso` / `exposure_time_ms` (needs `manual_exposure`), `mode="auto"` to go back; `ae_lock`, `awb_lock`; `antibanding` off / 50hz / 60hz / auto |
 | `camera_select_lens` | Switch active camera by id from `camera_info` |
+
+### Reading LEDs, screens and instruments
+
+Auto exposure is tuned for scenes, not light sources: a lit LED blows out to
+white and its colour is lost, and LCD/OLED screens or LED lighting can band.
+When the active camera lists `manual_exposure`:
+
+1. `camera_status` → `settings.measured` shows what auto exposure picked.
+2. `camera_set_exposure(iso=100, exposure_time_ms=2)` (try 1–10 ms) keeps LEDs
+   coloured and readable; screens usually need 5–20 ms.
+3. `camera_set_exposure(antibanding="50hz")` (or `60hz`) to match the mains
+   frequency if the image shows bands.
+4. `camera_set_focus(x=…, y=…)` to focus on the board or display instead of
+   whatever is in the centre.
+5. `camera_set_exposure(mode="auto")` and `camera_set_focus("continuous")` to
+   go back.
+
+The MCP server refuses these parameters with `UNSUPPORTED_CONTROL` when the
+active camera does not list the control, because older app versions would
+otherwise ignore them silently.
 
 ## Error codes agents should handle
 
