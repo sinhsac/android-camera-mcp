@@ -8,11 +8,13 @@ import java.nio.ByteOrder
  * Length-prefixed frame codec matching the server protocol.
  *
  * Frame = 4-byte big-endian length + payload
- * Payload = 1-byte kind (0x01 JSON, 0x02 JPEG) + content
+ * Payload = 1-byte kind (0x01 JSON, 0x02 JPEG, 0x03 typed blob) + content
  */
 object MessageKind {
     const val JSON: Byte = 0x01
     const val JPEG: Byte = 0x02
+    /** PNG / MP4 etc.; type in the reply's payload_type. Only if the gateway announced "blob". */
+    const val BLOB: Byte = 0x03
 }
 
 const val MAX_FRAME_SIZE = 20 * 1024 * 1024
@@ -24,6 +26,8 @@ class FrameEncoder {
     fun encodeJson(jsonUtf8: ByteArray): ByteArray = encode(MessageKind.JSON, jsonUtf8)
 
     fun encodeJpeg(jpeg: ByteArray): ByteArray = encode(MessageKind.JPEG, jpeg)
+
+    fun encodeBlob(blob: ByteArray): ByteArray = encode(MessageKind.BLOB, blob)
 
     private fun encode(kind: Byte, content: ByteArray): ByteArray {
         val payloadLen = 1 + content.size

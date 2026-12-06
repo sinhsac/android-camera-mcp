@@ -7,6 +7,7 @@ import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.TotalCaptureResult
 import android.os.Build
@@ -44,6 +45,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
@@ -165,12 +167,17 @@ data class ExposureRequest(
  * Camera ids are CameraX/Camera2 logical camera ids. Only cameras that CameraX
  * can open are reported, so every reported id can actually be selected.
  * Lifecycle and control calls must come from the main thread.
+ *
+ * [closeIdle] closes the camera to save power while no one uses it; the next
+ * [ensureStarted] opens it again with the same settings.
  */
 @androidx.annotation.OptIn(markerClass = [ExperimentalCamera2Interop::class])
 class CameraController(
     private val context: Context,
     private val executor: Executor,
     private val onCameraError: (String) -> Unit = {},
+    /** Called with true when a camera is bound and false when it is closed. */
+    private val onOpenChanged: (Boolean) -> Unit = {},
 ) {
     private val tag = "Camera"
     private var provider: ProcessCameraProvider? = null
@@ -194,8 +201,29 @@ class CameraController(
     @Volatile var activeCameraId: String? = null
         private set
 
-    /** True when the active camera delivers live frames (preview_frame / stream). */
-    val previewFramesAvailable: Boolean get() = imageAnalysis != null
+    /**
+     * True when the active camera delivers live frames (preview_frame / stream).
+     * While the camera is closed to save power, this is what it did when last open.
+     */
+    val previewFramesAvailable: Boolean
+        get() = imageAnalysis != null ||
+            (camera == null && activeCameraId?.let { liveFramesByCamera[it] } == true)
+
+    /** Whether each camera delivered live frames when it was last bound. */
+    private val liveFramesByCamera = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+    /** True while a camera is bound (open or opening). */
+    val isOpen: Boolean get() = camera != null
+
+    /** True while something reads live frames outside a command (stream, tracked target). */
+    val hasFrameUsers: Boolean
+        get() = frameSink != null || frameListeners.isNotEmpty() || pendingGrab.get() != null
+
+    /** Set by [closeIdle] until the camera has opened again. */
+    @Volatile private var closedForIdle = false
+
+    /** True while manual ISO / shutter is applied (brightness then means light emitted, not scene exposure). */
+    val manualExposureActive: Boolean get() = sensorOptions.manualExposure
 
     /**
      * Camera2 request options this app sets on top of CameraX. They are kept
@@ -220,6 +248,12 @@ class CameraController(
     private var focusMode = "continuous"
     private var focusPoint: NormPoint? = null
     private var focusDistance: Float? = null
+
+    // CameraX forgets these when the camera closes; they are put back when the
+    // same camera opens again and dropped when another camera is selected.
+    private var wantedZoom: Float? = null
+    private var wantedEv: Int? = null
+    private var wantedTorch = false
 
     // Last values the camera reported for a frame (auto or manual).
     @Volatile private var measuredIso: Int? = null
@@ -271,16 +305,29 @@ class CameraController(
         val encodeMs: Long = 0,
         /** Applied crop in upright normalized coords, if any. */
         val crop: CropRect? = null,
+        /** image/jpeg (sent as a JPEG frame) or image/png / video/mp4 (sent as a blob frame). */
+        val mimeType: String = "image/jpeg",
     )
+
+    /** Extra per-frame consumers (probe, wait, burst) that run next to a stream. */
+    private val frameListeners = java.util.concurrent.CopyOnWriteArrayList<(ImageProxy) -> Unit>()
 
     private val analyzer = ImageAnalysis.Analyzer { image ->
         try {
-            pendingGrab.getAndSet(null)?.invoke(image)
-            frameSink?.invoke(image)
-        } catch (t: Throwable) {
-            TraceLog.e(tag, "Frame handler failed", t)
+            runHandler { pendingGrab.getAndSet(null)?.invoke(image) }
+            frameSink?.let { sink -> runHandler { sink(image) } }
+            for (listener in frameListeners) runHandler { listener(image) }
         } finally {
             image.close()
+        }
+    }
+
+    /** One failing frame consumer must not starve the others. */
+    private inline fun runHandler(block: () -> Unit) {
+        try {
+            block()
+        } catch (t: Throwable) {
+            TraceLog.e(tag, "Frame handler failed", t)
         }
     }
 
@@ -294,6 +341,11 @@ class CameraController(
 
     /** Bind the camera if it is not bound (e.g. after an earlier failure). */
     suspend fun ensureStarted() {
+        if (camera != null && stuckForMs() > STUCK_MS) {
+            needsProviderReset = true
+            invalidate("camera stuck in ${lastStateType} for ${stuckForMs() / 1000}s")
+        }
+        if (needsProviderReset) resetProvider()
         if (camera != null) return
         val owner = lifecycleOwner
             ?: throw CameraOpException(CAMERA_UNAVAILABLE, "Camera not started")
@@ -301,13 +353,73 @@ class CameraController(
         val id = activeCameraId?.takeIf { wanted -> p.availableCameraInfos.any { idOf(it) == wanted } }
             ?: defaultCameraId(p)
             ?: throw CameraOpException(CAMERA_UNAVAILABLE, "No usable camera found")
-        bindTo(p, owner, id)
+        open(p, owner, id)
+    }
+
+    /** Bind [id], put back the settings CameraX forgot, and wait for exposure and focus. */
+    private suspend fun open(p: ProcessCameraProvider, owner: LifecycleOwner, id: String) {
+        val afterIdle = closedForIdle
+        clearMeasured() // values from the previous session would look settled
+        try {
+            bindTo(p, owner, id)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // A bad camera_id stays INVALID_ARGUMENT; only a failed open gets the hint.
+            val badArgument = e is CameraOpException && e.code == INVALID_ARGUMENT
+            if (!afterIdle || badArgument) throw e
+            throw reopenFailed(e.message)
+        }
+        restoreControls(id)
+        awaitSettled(afterIdle)
+        closedForIdle = false
+    }
+
+    private fun reopenFailed(detail: String?) = CameraOpException(
+        CAMERA_UNAVAILABLE,
+        "The camera was closed to save power and could not open again ($detail). " +
+            "If this keeps happening, set 'Close camera when idle' to Never in the app's Settings.",
+    )
+
+    /**
+     * Close the camera to save power while no one uses it. Settings, the
+     * selected camera and the provider stay; the next [ensureStarted] opens
+     * the camera again and puts the settings back.
+     */
+    fun closeIdle(reason: String) {
+        val cam = camera ?: return
+        val owner = lifecycleOwner
+        if (owner != null) cam.cameraInfo.cameraState.removeObservers(owner)
+        imageAnalysis?.clearAnalyzer()
+        try {
+            provider?.unbindAll()
+        } catch (e: Exception) {
+            TraceLog.w(tag, "unbindAll failed", e)
+        }
+        camera = null
+        imageCapture = null
+        imageAnalysis = null
+        transitionalSince = 0L
+        clearMeasured()
+        closedForIdle = true
+        TraceLog.i(tag, "Camera closed ($reason); it opens again on the next command")
+        onOpenChanged(false)
+    }
+
+    private fun clearMeasured() {
+        measuredIso = null
+        measuredExposureNs = null
+        measuredFocusDiopters = null
+        measuredAeState = null
+        measuredAfState = null
+        lastStateError = null
     }
 
     fun stop() {
         orientationListener?.disable()
         orientationListener = null
         frameSink = null
+        frameListeners.clear()
         pendingGrab.set(null)
         val owner = lifecycleOwner
         camera?.let { cam ->
@@ -319,10 +431,12 @@ class CameraController(
         }
         imageAnalysis?.clearAnalyzer()
         provider?.unbindAll()
+        val wasOpen = camera != null
         camera = null
         imageCapture = null
         imageAnalysis = null
         TraceLog.i(tag, "Camera closed")
+        if (wasOpen) onOpenChanged(false)
     }
 
     /** Free the frame thread. Call once, when the owner is destroyed. */
@@ -336,6 +450,10 @@ class CameraController(
      */
     fun invalidate(reason: String) {
         TraceLog.w(tag, "Reopening camera on next command: $reason")
+        // A rebind reuses CameraX's internal camera object. If that object is
+        // wedged (e.g. the camera HAL restarted while it was opening), only a
+        // fresh CameraX instance recovers, so reset the provider as well.
+        if (stuckForMs() > 0) needsProviderReset = true
         val owner = lifecycleOwner
         camera?.let { cam -> if (owner != null) cam.cameraInfo.cameraState.removeObservers(owner) }
         imageAnalysis?.clearAnalyzer()
@@ -344,13 +462,70 @@ class CameraController(
         } catch (e: Exception) {
             TraceLog.w(tag, "unbindAll failed", e)
         }
+        val wasOpen = camera != null
         camera = null
         imageCapture = null
         imageAnalysis = null
+        if (wasOpen) onOpenChanged(false)
+    }
+
+    // ---- Recovery from a wedged CameraX camera ----
+
+    /** Last public camera state and since when (elapsedRealtime) it is OPENING/CLOSING; 0 otherwise. */
+    @Volatile private var lastStateType: CameraState.Type? = null
+    @Volatile private var transitionalSince = 0L
+    @Volatile private var needsProviderReset = false
+    /** The last camera error since the camera was bound, e.g. "disabled by policy". */
+    @Volatile private var lastStateError: String? = null
+
+    private fun stuckForMs(): Long {
+        val since = transitionalSince
+        return if (since == 0L) 0L else SystemClock.elapsedRealtime() - since
+    }
+
+    private fun noteState(type: CameraState.Type) {
+        lastStateType = type
+        if (type == CameraState.Type.OPENING || type == CameraState.Type.CLOSING) {
+            if (transitionalSince == 0L) transitionalSince = SystemClock.elapsedRealtime()
+        } else {
+            transitionalSince = 0L
+        }
+    }
+
+    /**
+     * Shut down CameraX completely so the next bind creates new internal
+     * camera objects. Used after a camera got stuck opening/closing, which a
+     * normal unbind/rebind cannot clear. Settings stay as they are.
+     */
+    private suspend fun resetProvider() {
+        needsProviderReset = false
+        val p = provider ?: return
+        TraceLog.w(tag, "Restarting CameraX (camera was stuck)")
+        try {
+            p.unbindAll()
+            @Suppress("VisibleForTests")
+            p.shutdownAsync().await()
+        } catch (e: Exception) {
+            TraceLog.w(tag, "CameraX shutdown failed: ${e.message}")
+        }
+        provider = null
+        camera = null
+        imageCapture = null
+        imageAnalysis = null
+        transitionalSince = 0L
     }
 
     fun setFrameSink(sink: ((ImageProxy) -> Unit)?) {
         frameSink = sink
+    }
+
+    /**
+     * Receive every live frame on the analysis thread until the returned
+     * handle is closed. The frame is closed by the caller; do not keep it.
+     */
+    fun addFrameListener(listener: (ImageProxy) -> Unit): AutoCloseable {
+        frameListeners.add(listener)
+        return AutoCloseable { frameListeners.remove(listener) }
     }
 
     private fun startOrientationListener() {
@@ -428,21 +603,32 @@ class CameraController(
         }
 
         var lastType: CameraState.Type? = null
+        transitionalSince = 0L
+        lastStateError = null
         cam.cameraInfo.cameraState.observe(owner) { state ->
+            noteState(state.type)
             if (state.type != lastType) {
                 lastType = state.type
                 TraceLog.d(tag, "Camera $id state ${state.type}")
             }
             state.error?.let { err ->
                 val msg = "Camera $id error: ${errorName(err.code)}"
+                // CameraX retries recoverable errors while OPENING; CLOSED or
+                // PENDING_OPEN with an error means the camera is not coming.
+                if (state.type == CameraState.Type.CLOSED || state.type == CameraState.Type.PENDING_OPEN) {
+                    lastStateError = errorName(err.code)
+                }
                 TraceLog.w(tag, msg, err.cause)
                 onCameraError(msg)
             }
+            if (state.type == CameraState.Type.OPEN) lastStateError = null
         }
         camera = cam
         imageCapture = ic
         activeCameraId = id
+        liveFramesByCamera[id] = imageAnalysis != null
         restoreSensorOptions(cam, id)
+        onOpenChanged(true)
         val res = imageAnalysis?.resolutionInfo?.resolution
         TraceLog.i(
             tag,
@@ -583,7 +769,7 @@ class CameraController(
         val owner = lifecycleOwner ?: throw CameraOpException(CAMERA_UNAVAILABLE, "Camera not started")
         val p = provider ?: ProcessCameraProvider.getInstance(context).await().also { provider = it }
         if (cameraId == activeCameraId && camera != null) return
-        bindTo(p, owner, cameraId)
+        open(p, owner, cameraId)
     }
 
     /** @return the zoom ratio actually applied. */
@@ -596,6 +782,7 @@ class CameraController(
         }
         val clamped = ratio.coerceIn(state.minZoomRatio, state.maxZoomRatio)
         cam.cameraControl.setZoomRatio(clamped).awaitSafely()
+        wantedZoom = clamped
         return clamped
     }
 
@@ -606,6 +793,7 @@ class CameraController(
             throw CameraOpException(UNSUPPORTED_CONTROL, "Camera $activeCameraId has no flash/torch")
         }
         cam.cameraControl.enableTorch(enabled).awaitSafely()
+        wantedTorch = enabled
     }
 
     fun setFlashMode(mode: String) {
@@ -699,6 +887,26 @@ class CameraController(
             }
             else -> throw CameraOpException(INVALID_ARGUMENT, "focus mode must be continuous | auto | manual")
         }
+    }
+
+    /** The focus mode set by the last setFocus call, to put back after a one-shot change. */
+    data class FocusState(val mode: String, val point: NormPoint?, val distance: Float?)
+
+    fun focusState(): FocusState = FocusState(focusMode, focusPoint, focusDistance)
+
+    /** Put back a [focusState] snapshot (re-runs the AF scan for "auto"). */
+    suspend fun restoreFocus(state: FocusState) {
+        when (state.mode) {
+            "manual" -> setFocus("manual", state.distance)
+            "auto" -> setFocus("auto", null, state.point)
+            else -> setFocus("continuous", null)
+        }
+    }
+
+    /** Autofocus and focus-at-a-point support of the open camera. */
+    fun focusSupport(): Pair<Boolean, Boolean> {
+        val caps = describe(requireCamera().cameraInfo)
+        return caps.autofocus to caps.focusPoint
     }
 
     /** Metering point for an upright 0..1 point, relative to a bound use case's buffer. */
@@ -808,6 +1016,9 @@ class CameraController(
             focusMode = "continuous"
             focusPoint = null
             focusDistance = null
+            wantedZoom = null
+            wantedEv = null
+            wantedTorch = false
             measuredIso = null
             measuredExposureNs = null
             measuredFocusDiopters = null
@@ -816,10 +1027,10 @@ class CameraController(
             sensorOptionsCameraId = id
             return
         }
-        // A held focus point does not survive a rebind; CameraX is back to continuous AF.
-        if (focusMode == "auto") {
+        // CameraX is back to continuous AF. A held focus point is set again by
+        // restoreControls; a one-off scan at the centre is not.
+        if (focusMode == "auto" && focusPoint == null) {
             focusMode = "continuous"
-            focusPoint = null
         }
         if (!sensorOptions.isEmpty()) {
             Camera2CameraControl.from(cam.cameraControl).setCaptureRequestOptions(buildRequestOptions(sensorOptions))
@@ -827,10 +1038,80 @@ class CameraController(
         }
     }
 
+    /** Put back zoom, exposure compensation, torch and a held focus point after the camera reopened. */
+    private suspend fun restoreControls(id: String) {
+        val cam = camera ?: return
+        val restored = mutableListOf<String>()
+        wantedZoom?.takeIf { it != 1f }?.let { z ->
+            cam.cameraControl.setZoomRatio(z).awaitSafely()
+            restored += "zoom ${z}x"
+        }
+        wantedEv?.takeIf { it != 0 }?.let { ev ->
+            cam.cameraControl.setExposureCompensationIndex(ev).awaitSafely()
+            restored += "exposure compensation $ev"
+        }
+        if (wantedTorch && cam.cameraInfo.hasFlashUnit()) {
+            cam.cameraControl.enableTorch(true).awaitSafely()
+            restored += "torch"
+        }
+        val point = focusPoint
+        if (focusMode == "auto" && point != null) {
+            try {
+                setFocus("auto", null, point)
+                restored += "focus point"
+            } catch (e: CameraOpException) {
+                TraceLog.w(tag, "Focus point not restored: ${e.message}")
+                focusMode = "continuous"
+                focusPoint = null
+            }
+        }
+        if (restored.isNotEmpty()) TraceLog.i(tag, "Camera $id reopened; restored ${restored.joinToString()}")
+    }
+
+    /**
+     * After the camera opens, wait until auto exposure has settled and
+     * autofocus stopped scanning, so the first photo is not dark or soft.
+     * Gives up after [SETTLE_MAX_MS]. A camera error while waiting fails the
+     * command with that error.
+     */
+    private suspend fun awaitSettled(afterIdle: Boolean) {
+        val t0 = SystemClock.elapsedRealtime()
+        var settled = false
+        while (SystemClock.elapsedRealtime() - t0 < SETTLE_MAX_MS) {
+            lastStateError?.let { err ->
+                if (afterIdle) throw reopenFailed(err)
+                throw CameraOpException(CAMERA_UNAVAILABLE, "Camera could not open: $err")
+            }
+            if (isSettled()) {
+                settled = true
+                break
+            }
+            delay(SETTLE_POLL_MS)
+        }
+        val ms = SystemClock.elapsedRealtime() - t0
+        if (settled) {
+            TraceLog.d(tag, "Exposure and focus settled $ms ms after opening")
+        } else {
+            TraceLog.w(tag, "Exposure/focus not settled after $ms ms (state $lastStateType); continuing")
+        }
+    }
+
+    private fun isSettled(): Boolean {
+        val ae = measuredAeState ?: return false // no frame result yet
+        val aeOk = sensorOptions.manualExposure ||
+            ae == CameraMetadata.CONTROL_AE_STATE_CONVERGED ||
+            ae == CameraMetadata.CONTROL_AE_STATE_LOCKED ||
+            ae == CameraMetadata.CONTROL_AE_STATE_FLASH_REQUIRED
+        val af = measuredAfState
+        val afOk = af != CameraMetadata.CONTROL_AF_STATE_PASSIVE_SCAN &&
+            af != CameraMetadata.CONTROL_AF_STATE_ACTIVE_SCAN
+        return aeOk && afOk
+    }
+
     fun exposureJson(): JSONObject = JSONObject().apply {
         val o = sensorOptions
         put("mode", if (o.manualExposure) "manual" else "auto")
-        put("exposure_compensation", camera?.cameraInfo?.exposureState?.exposureCompensationIndex ?: 0)
+        put("exposure_compensation", camera?.cameraInfo?.exposureState?.exposureCompensationIndex ?: wantedEv ?: 0)
         if (o.manualExposure) {
             put("iso", o.iso)
             put("exposure_time_ns", o.exposureTimeNs)
@@ -845,8 +1126,12 @@ class CameraController(
     fun settingsJson(): JSONObject = JSONObject().apply {
         val info = camera?.cameraInfo
         put("camera_id", activeCameraId ?: JSONObject.NULL)
-        put("zoom_ratio", info?.zoomState?.value?.zoomRatio?.toDouble() ?: JSONObject.NULL)
-        put("torch", info?.torchState?.value == TorchState.ON)
+        put("open", info != null)
+        put(
+            "zoom_ratio",
+            info?.zoomState?.value?.zoomRatio?.toDouble() ?: wantedZoom?.toDouble() ?: JSONObject.NULL,
+        )
+        put("torch", if (info != null) info.torchState.value == TorchState.ON else wantedTorch)
         put(
             "flash_mode",
             when (flashMode) {
@@ -864,7 +1149,8 @@ class CameraController(
             },
         )
         put("exposure", exposureJson())
-        put(
+        // Readings from a closed camera would be stale, so they are left out.
+        if (info != null) put(
             "measured",
             JSONObject().apply {
                 measuredIso?.let { put("iso", it) }
@@ -891,6 +1177,7 @@ class CameraController(
         }
         val clamped = steps.coerceIn(state.exposureCompensationRange.lower, state.exposureCompensationRange.upper)
         cam.cameraControl.setExposureCompensationIndex(clamped).awaitSafely()
+        wantedEv = clamped
         return clamped
     }
 
@@ -924,8 +1211,21 @@ class CameraController(
      * If the camera does not deliver within [CAPTURE_TIMEOUT_MS], the binding
      * is dropped so the next command reopens the camera instead of hanging.
      */
-    @OptIn(ExperimentalCoroutinesApi::class)
     suspend fun capture(quality: Int, maxWidth: Int?, maxHeight: Int?, crop: CropRect? = null): CaptureResult {
+        val raw = captureRaw()
+        return encodeStill(raw, quality, maxWidth, maxHeight, crop)
+    }
+
+    /** A still as the camera delivered it: JPEG bytes in sensor orientation plus the rotation that makes it upright. */
+    class RawStill(val jpeg: ByteArray, val rotation: Int, val cameraId: String?, val captureMs: Long)
+
+    /**
+     * Take one still without decoding it. If the camera does not deliver
+     * within [CAPTURE_TIMEOUT_MS], the binding is dropped so the next command
+     * reopens the camera instead of hanging.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    suspend fun captureRaw(): RawStill {
         val ic = imageCapture ?: throw CameraOpException(CAMERA_UNAVAILABLE, "Camera is not open")
         ic.targetRotation = targetRotation
         val cameraId = activeCameraId
@@ -977,16 +1277,30 @@ class CameraController(
             )
         }
         val captureMs = SystemClock.elapsedRealtime() - t0
+        try {
+            if (image.format != ImageFormat.JPEG || image.planes.isEmpty()) {
+                throw CameraOpException(CAPTURE_FAILED, "Unexpected image format ${image.format}")
+            }
+            val buffer = image.planes[0].buffer
+            val bytes = ByteArray(buffer.remaining())
+            buffer.get(bytes)
+            return RawStill(bytes, image.imageInfo.rotationDegrees, cameraId, captureMs)
+        } finally {
+            image.close()
+        }
+    }
 
+    /**
+     * Encode a still: the result fits within maxWidth x maxHeight (either may
+     * be null), keeps the aspect ratio, is never upscaled, and has the pixels
+     * rotated upright so it does not depend on EXIF orientation.
+     */
+    suspend fun encodeStill(raw: RawStill, quality: Int, maxWidth: Int?, maxHeight: Int?, crop: CropRect? = null): CaptureResult {
         val t1 = SystemClock.elapsedRealtime()
         val result = withContext(Dispatchers.Default) {
-            try {
-                encode(image, quality.coerceIn(1, 100), maxWidth, maxHeight, cameraId, crop)
-            } finally {
-                image.close()
-            }
+            encode(raw.jpeg, raw.rotation, quality.coerceIn(1, 100), maxWidth, maxHeight, raw.cameraId, crop)
         }
-        return result.copy(captureMs = captureMs, encodeMs = SystemClock.elapsedRealtime() - t1)
+        return result.copy(captureMs = raw.captureMs, encodeMs = SystemClock.elapsedRealtime() - t1)
     }
 
     /**
@@ -1023,6 +1337,76 @@ class CameraController(
         } finally {
             pendingGrab.compareAndSet(handler, null)
         }
+    }
+
+    /** One live frame as an upright bitmap (caller recycles it). */
+    suspend fun grabBitmap(maxDimension: Int, crop: CropRect? = null, timeoutMs: Long = FRAME_TIMEOUT_MS): Bitmap {
+        if (imageAnalysis == null) {
+            throw CameraOpException(UNSUPPORTED_CONTROL, "Live frames are not available on camera $activeCameraId")
+        }
+        val deferred = CompletableDeferred<Bitmap>()
+        val handle = addFrameListener { img ->
+            if (!deferred.isCompleted) {
+                try {
+                    val bmp = frameToBitmap(img, maxDimension, crop)
+                    if (!deferred.complete(bmp)) bmp.recycle()
+                } catch (t: Throwable) {
+                    deferred.completeExceptionally(t)
+                }
+            }
+        }
+        try {
+            return withTimeoutOrNull(timeoutMs) { deferred.await() }
+                ?: throw CameraOpException(CAPTURE_FAILED, "No live frame within $timeoutMs ms")
+        } finally {
+            handle.close()
+        }
+    }
+
+    /** The YUV planes of an analysis frame, for sampling without a bitmap. */
+    fun yuvPlanes(image: ImageProxy): com.androidcameramcp.agent.vision.YuvPlanes {
+        val p = image.planes
+        return com.androidcameramcp.agent.vision.YuvPlanes(
+            y = p[0].buffer,
+            yRowStride = p[0].rowStride,
+            u = p[1].buffer,
+            v = p[2].buffer,
+            uvRowStride = p[1].rowStride,
+            uvPixelStride = p[1].pixelStride,
+            width = image.width,
+            height = image.height,
+        )
+    }
+
+    /**
+     * An analysis frame as an upright bitmap, optionally cropped, scaled so its
+     * long edge is at most [maxDimension]. Call on the analysis thread; the
+     * caller owns (and recycles) the result.
+     */
+    fun frameToBitmap(image: ImageProxy, maxDimension: Int, crop: CropRect? = null): Bitmap {
+        val src = image.toBitmap()
+        val rotation = image.imageInfo.rotationDegrees
+        var upright = if (rotation == 0) {
+            src
+        } else {
+            Bitmap.createBitmap(src, 0, 0, src.width, src.height, Matrix().apply { postRotate(rotation.toFloat()) }, true)
+                .also { src.recycle() }
+        }
+        crop?.clamped()?.let { c ->
+            val cropped = cropBitmap(upright, c)
+            if (cropped !== upright) upright.recycle()
+            upright = cropped
+        }
+        val scale = min(1f, maxDimension.toFloat() / max(upright.width, upright.height))
+        if (scale >= 1f) return upright
+        val scaled = Bitmap.createScaledBitmap(
+            upright,
+            max(1, (upright.width * scale).toInt()),
+            max(1, (upright.height * scale).toInt()),
+            true,
+        )
+        if (scaled !== upright) upright.recycle()
+        return scaled
     }
 
     /** Encode an analysis frame as an upright JPEG. Call on the analysis thread. */
@@ -1087,19 +1471,14 @@ class CameraController(
     }
 
     private fun encode(
-        image: ImageProxy,
+        bytes: ByteArray,
+        rotation: Int,
         quality: Int,
         maxWidth: Int?,
         maxHeight: Int?,
         cameraId: String?,
         crop: CropRect? = null,
     ): CaptureResult {
-        if (image.format != ImageFormat.JPEG || image.planes.isEmpty()) {
-            throw CameraOpException(CAPTURE_FAILED, "Unexpected image format ${image.format}")
-        }
-        val buffer = image.planes[0].buffer
-        val bytes = ByteArray(buffer.remaining())
-        buffer.get(bytes)
 
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
@@ -1107,7 +1486,6 @@ class CameraController(
         val srcH = bounds.outHeight
         if (srcW <= 0 || srcH <= 0) throw CameraOpException(CAPTURE_FAILED, "Camera returned an unreadable JPEG")
 
-        val rotation = image.imageInfo.rotationDegrees
         val appliedCrop = crop?.clamped()
         val swap = rotation % 180 != 0
         val uprightW = if (swap) srcH else srcW
@@ -1219,6 +1597,13 @@ class CameraController(
         const val CAPTURE_TIMEOUT_MS = 20_000L
         const val FRAME_TIMEOUT_MS = 4_000L
         private val ANALYSIS_SIZE = Size(1280, 960)
+
+        /** A camera OPENING/CLOSING longer than this is treated as stuck. */
+        const val STUCK_MS = 8_000L
+
+        /** Longest wait for exposure and focus to settle after the camera opens. */
+        const val SETTLE_MAX_MS = 1_500L
+        private const val SETTLE_POLL_MS = 50L
 
         /** Starting values for manual exposure when nothing was measured yet. */
         private const val DEFAULT_ISO = 100

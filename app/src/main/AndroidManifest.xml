@@ -20,6 +20,11 @@
         android:required="false" />
 
     <!-- largeHeap: full-resolution captures decode and rotate 12+ MP bitmaps -->
+    <!-- On-device AI pack: report whether Google Play Services is present (models work without it). -->
+    <queries>
+        <package android:name="com.google.android.gms" />
+    </queries>
+
     <application
         android:name=".AgentApp"
         android:largeHeap="true"

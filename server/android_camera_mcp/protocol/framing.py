@@ -21,6 +21,11 @@ from typing import Optional, Tuple
 class MessageKind(IntEnum):
     JSON = 0x01
     JPEG = 0x02
+    # Binary payload whose type is given by the preceding JSON reply's
+    # "payload_type" (image/png, video/mp4). Only sent by phones after the
+    # gateway announced "blob" in gateway_features; older gateways close the
+    # connection on unknown kinds.
+    BLOB = 0x03
 
 
 # Conservative limit for still images (20 MiB)
@@ -50,6 +55,10 @@ class FrameEncoder:
     @staticmethod
     def encode_jpeg(data: bytes, max_size: int = MAX_FRAME_SIZE) -> bytes:
         return FrameEncoder._encode(MessageKind.JPEG, data, max_size)
+
+    @staticmethod
+    def encode_blob(data: bytes, max_size: int = MAX_FRAME_SIZE) -> bytes:
+        return FrameEncoder._encode(MessageKind.BLOB, data, max_size)
 
 
 class FrameDecoder:

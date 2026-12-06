@@ -76,6 +76,11 @@ dependencies {
     implementation("com.google.mlkit:text-recognition:16.0.1")
     implementation("com.google.mlkit:barcode-scanning:17.3.0")
 
+    // Optional on-device AI pack (off by default; models are downloaded on
+    // demand and pinned by SHA-256): hands/gestures, face blur, object cut-out,
+    // object detection. Works without Google Play Services.
+    implementation("com.google.mediapipe:tasks-vision:1.3.0")
+
     // JSON: the built-in org.json is used
 
     testImplementation("junit:junit:4.13.2")

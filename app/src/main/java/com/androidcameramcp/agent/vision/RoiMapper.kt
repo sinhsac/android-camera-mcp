@@ -37,6 +37,15 @@ object RoiMapper {
         }
     }
 
+    /** Upright rectangle -> the same rectangle in the unrotated camera buffer (both normalized 0..1). */
+    fun uprightRectToBuffer(r: NormRect, rotationDegrees: Int): NormRect {
+        val a = uprightToBuffer(NormPoint(r.x, r.y), rotationDegrees)
+        val b = uprightToBuffer(NormPoint(r.x + r.w, r.y + r.h), rotationDegrees)
+        val x0 = minOf(a.x, b.x)
+        val y0 = minOf(a.y, b.y)
+        return NormRect(x0, y0, maxOf(a.x, b.x) - x0, maxOf(a.y, b.y) - y0)
+    }
+
     private fun normalize(degrees: Int): Int {
         val d = ((degrees % 360) + 360) % 360
         return (d + 45) / 90 * 90 % 360

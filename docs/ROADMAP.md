@@ -69,13 +69,27 @@ Exit: stable operation during normal Wi-Fi interruptions and safe rejection of u
 - [x] Phone-side ROI crop (`crop_x/y/w/h` on `camera_capture`, `camera_preview`, `camera_analyze`).
 - [x] Offline on-device ML Kit analysis (`camera_analyze`: OCR, QR/barcodes, exposure/focus stats).
 - [x] PyPI package (`android-camera-mcp` / `uvx android-camera-mcp`) and Official MCP Registry (`io.github.sinhsac/android-camera-mcp`) with automated OIDC publishing (`publish-mcp.yml`).
-- [ ] Optional video recording if a concrete use case emerges.
+- [x] Short MP4 clips for motion review, with keyframe sheets and frame extraction for agents.
 - [x] Signed release APK pipeline — debug APK via CI; release signing documented as follow-up (personal LAN use is debug-signed).
 - [x] Install/update documentation (`docs/INSTALL.md`).
 
+## Phase 6 — Bench Eyes
+
+- [x] Probe up to eight LED/indicator regions for state, colour, blink rate, duty and timing without uploading frames.
+- [x] Capture timed burst contact sheets and wait for scene change or stability on the phone.
+- [x] Cache a full-resolution still in the gateway and inspect many native-pixel crops with `camera_zoom`.
+- [x] Save and reapply named bench views with scene-match warnings.
+- [x] Offer downloadable on-device gesture, face, segmentation and object models, off by default, with device-tier recommendations and benchmarks.
+- [x] Wait for hands to clear, a gesture, or pointing; blur faces before sending requested images.
+- [x] Cut out one selected object; track one target through captures, bursts, waits and clips.
+- [x] Record short H.264 MP4 clips for people and return timed keyframe sheets and selected frames for agents.
+- [x] Add typed blob frames behind `gateway_features`, host-clock timestamps and toolsets to bound MCP context.
+- [x] Phone-side clarity options on `camera_capture`: `focus_on_crop`, `ensure_sharp` and multi-frame `stack`.
+
+Next: a pre-roll clip ring buffer, high-speed capture, tap-to-select on the phone, talking back to the human, and measuring/comparing parts or changes across images.
+
 ## Post-MVP ideas
 
-- Video short clips with CameraX VideoCapture.
 - Production signing keys in CI secrets and Play Store pipeline.
 - Log viewer on the gateway (HTTP or MCP tool).
 - Capture presets tuned per device from capability feedback.

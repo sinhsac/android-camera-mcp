@@ -16,6 +16,8 @@ Suggested internal layers:
 
 Keep camera API calls on a controlled executor/thread. Do not let socket callbacks directly mutate camera state.
 
+For Bench Eyes, `CameraController` multiplexes each live analysis frame to a pending one-shot grab, the stream sink and registered frame listeners. A failing listener does not stop the others. `BenchOps` uses listeners for LED probes, timed bursts and change/stability waits. `MlOps` connects protocol actions to `MlEngine` (MediaPipe inference and backend benchmark) and `ModelStore` (on-demand model download, SHA-256 verification and enabled state). `TargetSession` selects one object and follows it with `TemplateTracker`, with optional resegmentation and focus updates. `ClipRecorder` samples live frames into an H.264 MP4 with `MediaCodec`/`MediaMuxer` and keeps three recent clips for later frame extraction.
+
 ### 2. Camera Gateway
 
 A server process that accepts agent connections and presents a stable device abstraction.
@@ -27,6 +29,8 @@ Suggested modules:
 - `session`: request correlation, timeout and cancellation.
 - `media`: JPEG frame storage/forwarding and optional stream queue.
 - `api`: internal interface consumed by MCP tools.
+
+The implemented gateway also has a bounded in-memory capture cache for full-resolution JPEGs. `camera_capture(keep=true)` stores one still and returns a display copy; `camera_zoom` reads that same instant locally. The frame receiver correlates JSON replies with JPEG or typed blob frames, checks PNG/MP4 magic bytes and discards late payloads. The registry keeps recent heartbeat clock samples, and the gateway adds estimated host capture/start times to phone replies when an offset is available.
 
 ### 3. MCP Server
 
@@ -55,8 +59,8 @@ The gateway should reject or queue conflicting operations according to a documen
 3. Gateway creates a unique request ID and sends a capture command.
 4. Android checks camera availability and applies supported options.
 5. Android captures JPEG.
-6. Android sends a response followed by a binary image frame (or a single typed response envelope with binary payload).
-7. Gateway validates payload length and image type.
+6. Android sends a JSON response followed by a binary JPEG frame (`0x02`). Transparent cut-outs and fetched clips use a typed blob frame (`0x03`) after `blob` negotiation in the registration ack.
+7. Gateway validates frame length and payload magic against the declared image/video type.
 8. MCP server returns the image as MCP image content.
 
 ## Preview and streaming path

@@ -18,7 +18,14 @@ import com.androidcameramcp.agent.history.ActionHistory
 import com.androidcameramcp.agent.history.ActionHistoryStore
 import com.androidcameramcp.agent.log.TraceLog
 import com.androidcameramcp.agent.service.CameraAgentService
+import com.androidcameramcp.agent.vision.ml.MlCapabilityProbe
+import com.androidcameramcp.agent.vision.ml.MlEngine
+import com.androidcameramcp.agent.vision.ml.ModelCatalog
+import com.androidcameramcp.agent.vision.ml.ModelSpec
+import com.androidcameramcp.agent.vision.ml.ModelStore
+import com.androidcameramcp.agent.vision.ml.Tier
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.materialswitch.MaterialSwitch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -36,6 +43,10 @@ class SettingsFragment : Fragment() {
     private val host: AgentHost? get() = activity as? AgentHost
     private var lastStatus = CameraAgentService.Status()
     private var updatingPresets = false
+    private val mlStore by lazy { ModelStore(requireContext().applicationContext) }
+    /** Only for benchmarks started here; the agent service has its own engine. */
+    private var mlEngine: MlEngine? = null
+    private var mlTier = Tier.BASIC
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -106,11 +117,13 @@ class SettingsFragment : Fragment() {
         }
 
         binding.btnClearHistory.setOnClickListener { confirmClearHistory() }
+        setupIdleClose()
         binding.btnGrantPermissions.setOnClickListener { host?.requestPermissions() }
         binding.btnBattery.setOnClickListener { host?.openBatterySettings() }
 
         observeStatus()
         observeHistoryStats()
+        setupMl()
     }
 
     override fun onResume() {
@@ -121,7 +134,104 @@ class SettingsFragment : Fragment() {
 
     override fun onDestroyView() {
         super.onDestroyView()
+        mlEngine?.close()
+        mlEngine = null
         _binding = null
+    }
+
+    // ---- On-device AI ----
+
+    private fun setupMl() {
+        val ctx = requireContext().applicationContext
+        binding.switchBlurFaces.setOnCheckedChangeListener { button, checked ->
+            if (button.isPressed) mlStore.alwaysBlurFaces = checked
+        }
+        viewLifecycleOwner.lifecycleScope.launch {
+            val profile = withContext(Dispatchers.Default) { MlCapabilityProbe.profile(ctx) }
+            val b = _binding ?: return@launch
+            mlTier = profile.tier
+            b.txtMlDevice.text = getString(
+                R.string.settings_ml_device,
+                profile.tier.label,
+                profile.soc,
+                profile.totalRamMb / 1024.0,
+                profile.gpuRenderer,
+            )
+            renderMlModels()
+        }
+    }
+
+    private fun renderMlModels() {
+        val b = _binding ?: return
+        val ctx = requireContext()
+        b.layoutMlModels.removeAllViews()
+        for (spec in ModelCatalog.ALL) {
+            val info = android.widget.TextView(ctx).apply {
+                setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodySmall)
+                text = describeModel(spec)
+                setPadding(0, 0, 0, (6 * resources.displayMetrics.density).toInt())
+            }
+            val sw = MaterialSwitch(ctx).apply {
+                text = spec.title
+                isChecked = mlStore.isEnabled(spec) && mlStore.isReady(spec)
+            }
+            sw.setOnCheckedChangeListener { button, checked ->
+                if (!button.isPressed) return@setOnCheckedChangeListener
+                if (checked) {
+                    enableModel(spec, sw, info)
+                } else {
+                    mlStore.setEnabled(spec, false)
+                    info.text = describeModel(spec)
+                    syncBlurSwitch()
+                }
+            }
+            b.layoutMlModels.addView(sw)
+            b.layoutMlModels.addView(info)
+        }
+        syncBlurSwitch()
+    }
+
+    private fun enableModel(spec: ModelSpec, sw: MaterialSwitch, info: android.widget.TextView) {
+        sw.isEnabled = false
+        viewLifecycleOwner.lifecycleScope.launch {
+            try {
+                if (!mlStore.isReady(spec)) {
+                    info.text = getString(R.string.settings_ml_working, "Downloading ${spec.sizeBytes / 1_000_000} MB")
+                    mlStore.download(spec)
+                }
+                mlStore.setEnabled(spec, true)
+                info.text = getString(R.string.settings_ml_working, "Measuring GPU / NPU / CPU speed")
+                val engine = mlEngine ?: MlEngine(requireContext().applicationContext, mlStore).also { mlEngine = it }
+                engine.benchmark(spec)
+            } catch (e: Exception) {
+                TraceLog.w("Settings", "Enabling model ${spec.id} failed", e)
+                if (!mlStore.isReady(spec)) mlStore.setEnabled(spec, false)
+                context?.let { Toast.makeText(it, "${spec.title}: ${e.message}", Toast.LENGTH_LONG).show() }
+            } finally {
+                if (_binding != null) {
+                    sw.isEnabled = true
+                    sw.isChecked = mlStore.isEnabled(spec) && mlStore.isReady(spec)
+                    info.text = describeModel(spec)
+                    syncBlurSwitch()
+                }
+            }
+        }
+    }
+
+    private fun describeModel(spec: ModelSpec): String {
+        val parts = mutableListOf<String>()
+        parts += if (mlStore.isReady(spec)) "downloaded" else "not downloaded"
+        if (spec.recommendedFrom.ordinal <= mlTier.ordinal) parts += "recommended for this phone"
+        mlStore.benchmark(spec)?.let { parts += "${it.optString("backend")} ${it.optDouble("p50_ms")} ms" }
+        return getString(R.string.settings_ml_model_state, spec.sizeBytes / 1_000_000.0, parts.joinToString(" · ")) +
+            "\n" + spec.description
+    }
+
+    private fun syncBlurSwitch() {
+        val b = _binding ?: return
+        val facesOn = mlStore.isEnabled(ModelCatalog.FACES) && mlStore.isReady(ModelCatalog.FACES)
+        b.switchBlurFaces.isEnabled = facesOn
+        b.switchBlurFaces.isChecked = facesOn && mlStore.alwaysBlurFaces
     }
 
     private fun observeStatus() {
@@ -188,6 +298,25 @@ class SettingsFragment : Fragment() {
                 HistoryAdapter.formatSize(stats.totalImageBytes),
             )
             b.btnClearHistory.isEnabled = stats.totalCount > 0
+        }
+    }
+
+    private fun setupIdleClose() {
+        val ctx = requireContext()
+        val chips = mapOf(
+            30 to R.id.chipIdle30,
+            60 to R.id.chipIdle60,
+            300 to R.id.chipIdle300,
+            0 to R.id.chipIdleNever,
+        )
+        val current = AgentPrefs.getCameraIdleCloseSec(ctx)
+        // A value set some other way shows the nearest choice.
+        val shown = if (current == 0) 0 else chips.keys.filter { it > 0 }.minBy { kotlin.math.abs(it - current) }
+        binding.chipsIdleClose.check(chips.getValue(shown))
+        binding.chipsIdleClose.setOnCheckedStateChangeListener { _, checkedIds ->
+            val seconds = chips.entries.firstOrNull { it.value == checkedIds.firstOrNull() }?.key
+                ?: return@setOnCheckedStateChangeListener
+            AgentPrefs.setCameraIdleCloseSec(ctx, seconds)
         }
     }
 

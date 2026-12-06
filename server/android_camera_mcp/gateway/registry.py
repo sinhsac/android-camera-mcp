@@ -8,7 +8,9 @@ old one, and cleanup of the old socket must not remove the new entry.
 from __future__ import annotations
 
 import asyncio
+import statistics
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -31,9 +33,18 @@ class DeviceInfo:
     # Battery / thermal snapshot from the latest heartbeat.
     health: Dict[str, Any] = field(default_factory=dict)
     connection: Optional[DeviceConnection] = field(default=None, repr=False)
+    # host_ms - phone_ms for recent heartbeats (includes one-way network latency).
+    clock_samples: deque = field(default_factory=lambda: deque(maxlen=12), repr=False)
 
     def touch(self) -> None:
         self.last_seen = time.time()
+
+    @property
+    def clock_offset_ms(self) -> Optional[int]:
+        """Median of host minus phone wall clock, or None before the first heartbeat."""
+        if not self.clock_samples:
+            return None
+        return int(round(statistics.median(self.clock_samples)))
 
     def to_public(self) -> Dict[str, Any]:
         return {
@@ -47,6 +58,7 @@ class DeviceInfo:
             "camera_id": self.camera_id,
             "stream_id": self.stream_id,
             "health": self.health,
+            "clock_offset_ms": self.clock_offset_ms,
             "connected_at": self.connected_at,
             "last_seen": self.last_seen,
         }
@@ -129,6 +141,19 @@ class DeviceRegistry:
             if health is not None:
                 dev.health = health
             dev.touch()
+
+    async def note_clock(
+        self,
+        device_id: str,
+        phone_ms: float,
+        host_ms: float,
+        connection: Optional[DeviceConnection] = None,
+    ) -> None:
+        """Record one heartbeat's phone timestamp against the host receive time."""
+        async with self._lock:
+            dev = await self._current(device_id, connection)
+            if dev:
+                dev.clock_samples.append(host_ms - phone_ms)
 
     async def touch(
         self, device_id: str, connection: Optional[DeviceConnection] = None

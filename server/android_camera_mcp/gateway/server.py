@@ -30,6 +30,8 @@ from ..protocol.framing import FrameDecoder, FramingError, MessageKind
 from ..protocol.messages import CommandMessage, ErrorCodes, parse_control
 
 from .connection import AwaitingPayload, DeviceConnection
+from .capture_cache import CaptureCache
+from .capture_image import normalized_crop, preview_jpeg, zoom_jpeg
 from .log_store import DeviceLogStore
 from .rate_limit import RateLimited, RateLimiter
 from .registry import DeviceInfo, DeviceRegistry
@@ -58,6 +60,17 @@ ALLOWED_ACTIONS = {
     "select_camera",
     "stream_start",
     "stream_stop",
+    "probe",
+    "burst",
+    "wait_change",
+    "ml",
+    "cutout",
+    "target_set",
+    "target_status",
+    "target_clear",
+    "clip",
+    "clip_get",
+    "clip_frames",
 }
 
 # Light, read-only or stop actions skip the per-device queue so they are
@@ -65,6 +78,17 @@ ALLOWED_ACTIONS = {
 UNQUEUED_ACTIONS = {"get_status", "stream_stop"}
 
 JPEG_MAGIC = b"\xff\xd8"
+
+# What this gateway understands beyond protocol v1 basics; sent in the
+# register ack so phones only use newer frame kinds when supported.
+GATEWAY_FEATURES = ["blob"]
+
+# Payload types accepted in BLOB frames, with a cheap content check.
+BLOB_MAGIC = {
+    "image/jpeg": lambda b: b.startswith(JPEG_MAGIC),
+    "image/png": lambda b: b.startswith(b"\x89PNG\r\n\x1a\n"),
+    "video/mp4": lambda b: len(b) > 12 and b[4:8] == b"ftyp",
+}
 
 # Minimum phone-side budget for a capture: the phone's 20 s camera watchdog
 # plus encode and upload time. Queue wait is cut short to keep this reserve.
@@ -103,6 +127,7 @@ class GatewayServer:
             max_queue=max_queue_per_device,
         )
         self.log_store = log_store or DeviceLogStore()
+        self.capture_cache = CaptureCache()
         self._server: Optional[asyncio.AbstractServer] = None
         self._janitor_task: Optional[asyncio.Task] = None
         self._connections: Set[DeviceConnection] = set()
@@ -202,6 +227,8 @@ class GatewayServer:
                         await self._on_control(conn, content)
                     elif kind == MessageKind.JPEG:
                         await self._on_jpeg(conn, content)
+                    elif kind == MessageKind.BLOB:
+                        await self._on_jpeg(conn, content, blob=True)
         except FramingError as e:
             logger.warning("Framing error from %s, closing: %s", conn, e)
         except (ConnectionError, OSError) as e:
@@ -262,6 +289,11 @@ class GatewayServer:
                 logger.debug("Heartbeat ack to %s failed: %s", conn, e)
             health = msg.get("health")
             state = msg.get("state")
+            phone_ms = msg.get("timestamp_ms")
+            if isinstance(phone_ms, (int, float)) and not isinstance(phone_ms, bool):
+                await self.registry.note_clock(
+                    conn.device_id, float(phone_ms), time.time() * 1000, connection=conn
+                )
             await self.registry.update_state(
                 conn.device_id,
                 connection=conn,
@@ -371,7 +403,7 @@ class GatewayServer:
                     "type": "response",
                     "request_id": "register",
                     "success": True,
-                    "data": {"message": "registered"},
+                    "data": {"message": "registered", "gateway_features": GATEWAY_FEATURES},
                 }
             )
         except Exception as e:
@@ -399,6 +431,32 @@ class GatewayServer:
         # following JPEG frame is consumed and discarded.
         conn.awaiting_payload = awaiting
 
+    async def _on_blob(
+        self, conn: DeviceConnection, awaiting: AwaitingPayload, content: bytes, transfer_ms: int
+    ) -> None:
+        payload_type = str(awaiting.data.get("payload_type") or "")
+        magic = BLOB_MAGIC.get(payload_type)
+        ok = awaiting.kind != "stream" and magic is not None and magic(content)
+        if not ok:
+            error = {
+                "code": ErrorCodes.CAPTURE_FAILED,
+                "message": f"Device payload is not a valid {payload_type or 'typed'} blob",
+            }
+            done = await self.sessions.complete(
+                awaiting.request_id, success=False, error=error, connection=conn
+            )
+        else:
+            data = dict(awaiting.data)
+            data["gateway_transfer_ms"] = transfer_ms
+            data["mime_type"] = payload_type
+            done = await self.sessions.complete(
+                awaiting.request_id, success=True, data=data, image=content, connection=conn
+            )
+        if done is None:
+            logger.info("Late %s payload for %s discarded", payload_type, awaiting.request_id)
+        else:
+            logger.debug("%s %d bytes for %s in %d ms", payload_type, len(content), awaiting.request_id, transfer_ms)
+
     async def _handle_response(
         self, conn: DeviceConnection, msg: Dict[str, Any]
     ) -> None:
@@ -425,13 +483,19 @@ class GatewayServer:
         if done is None:
             logger.info("Stale response %s from %s discarded", request_id, conn)
 
-    async def _on_jpeg(self, conn: DeviceConnection, content: bytes) -> None:
+    async def _on_jpeg(self, conn: DeviceConnection, content: bytes, blob: bool = False) -> None:
+        """Payload frame for the pending response: a JPEG (kind 0x02) or a
+        typed blob (kind 0x03, type from the reply's payload_type)."""
         awaiting = conn.awaiting_payload
         conn.awaiting_payload = None
         if awaiting is None:
-            logger.debug("Unexpected JPEG (%d bytes) from %s discarded", len(content), conn)
+            logger.debug("Unexpected payload (%d bytes) from %s discarded", len(content), conn)
             return
         transfer_ms = _ms(time.monotonic() - awaiting.started_at)
+
+        if blob:
+            await self._on_blob(conn, awaiting, content, transfer_ms)
+            return
 
         if awaiting.kind == "stream":
             st = self._streams.get(conn.device_id or "")
@@ -570,8 +634,28 @@ class GatewayServer:
             result = error_result(ErrorCodes.RATE_LIMITED, str(e))
 
         self._attach_timing(result, queue_ms, time.monotonic() - t0)
+        await self._attach_host_times(device_id, result)
         self._log_result(device_id, action, result)
         return result
+
+    async def _attach_host_times(self, device_id: str, result: Dict[str, Any]) -> None:
+        """Add host-clock ISO times next to phone wall-clock fields
+        (``captured_at_ms`` -> ``host_captured_at``, ``started_at_ms`` ->
+        ``host_started_at``) so frames line up with logs on this machine."""
+        data = result.get("data")
+        if not isinstance(data, dict):
+            return
+        keys = [k for k in ("captured_at_ms", "started_at_ms") if isinstance(data.get(k), (int, float))]
+        if not keys:
+            return
+        dev = await self.registry.get(device_id)
+        offset = dev.clock_offset_ms if dev else None
+        if offset is None:
+            return
+        data["clock_offset_ms"] = offset
+        for key in keys:
+            host_ms = float(data[key]) + offset
+            data["host_" + key[: -len("_ms")]] = _iso_local(host_ms)
 
     async def _send_now(
         self,
@@ -669,7 +753,12 @@ class GatewayServer:
         crop_h: Optional[float] = None,
         focus_x: Optional[float] = None,
         focus_y: Optional[float] = None,
+        privacy_blur: Optional[bool] = None,
         timeout: float = 45.0,
+        keep: Optional[bool] = None,
+        focus_on_crop: Optional[bool] = None,
+        ensure_sharp: Optional[bool] = None,
+        stack: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Capture a still. width/height/max_dimension are an upper bound; the
         phone downsizes while keeping the aspect ratio and never upscales.
@@ -683,16 +772,23 @@ class GatewayServer:
 
         focus_x/focus_y: optional normalized point (0..1, upright coords) to
         focus and meter on before the shot. Both must be set together.
+
+        keep: request the full-resolution JPEG, cache it, and return a small
+        display copy plus a capture_id for later local zooms.
+
+        focus_on_crop / ensure_sharp / stack (2-8): phone-side clarity options
+        (feature "clarity"); see the camera_capture tool.
         """
         params: Dict[str, Any] = {"quality": max(1, min(100, int(jpeg_quality)))}
-        for name, value in (("width", width), ("height", height)):
+        size_limits = () if keep else (("width", width), ("height", height))
+        for name, value in size_limits:
             if value is not None:
                 if int(value) <= 0:
                     return error_result(
                         ErrorCodes.INVALID_ARGUMENT, f"{name} must be positive"
                     )
                 params[name] = int(value)
-        if max_dimension is not None:
+        if max_dimension is not None and not keep:
             if int(max_dimension) <= 0:
                 return error_result(
                     ErrorCodes.INVALID_ARGUMENT, "max_dimension must be positive"
@@ -738,10 +834,94 @@ class GatewayServer:
                 )
             params["focus_x"] = fx
             params["focus_y"] = fy
+        if privacy_blur:
+            params["privacy_blur"] = True
+        if focus_on_crop:
+            params["focus_on_crop"] = True
+        if ensure_sharp:
+            params["ensure_sharp"] = True
+        if stack is not None and int(stack) != 1:
+            if not 2 <= int(stack) <= 8:
+                return error_result(ErrorCodes.INVALID_ARGUMENT, "stack must be 1-8")
+            params["stack"] = int(stack)
 
-        return await self.send_command(
+        result = await self.send_command(
             device_id, "capture", params=params, timeout=timeout, was_capture=True
         )
+        if not keep or not result.get("success"):
+            return result
+        full_jpeg = result.get("image")
+        if not full_jpeg:
+            return error_result(ErrorCodes.CAPTURE_FAILED, "capture returned no JPEG to keep")
+        try:
+            display, width, height, full_width, full_height = preview_jpeg(
+                full_jpeg, int(max_dimension) if max_dimension else 1600
+            )
+            capture_id = self.capture_cache.put(
+                device_id, full_jpeg, {**(result.get("data") or {}), "device_id": device_id}
+            )
+        except ValueError as exc:
+            return error_result(ErrorCodes.INVALID_ARGUMENT, str(exc))
+        except OSError as exc:
+            return error_result(ErrorCodes.CAPTURE_FAILED, f"invalid JPEG from phone: {exc}")
+        result["image"] = display
+        result["data"] = {
+            **(result.get("data") or {}),
+            "width": width,
+            "height": height,
+            "capture_id": capture_id,
+            "full_width": full_width,
+            "full_height": full_height,
+            "full_bytes": len(full_jpeg),
+            "kept": True,
+        }
+        return result
+
+    async def zoom(
+        self,
+        capture_id: str,
+        crop_x: Optional[float] = None,
+        crop_y: Optional[float] = None,
+        crop_w: Optional[float] = None,
+        crop_h: Optional[float] = None,
+        max_dimension: int = 1600,
+        jpeg_quality: int = 90,
+        original: bool = False,
+    ) -> Dict[str, Any]:
+        """Return a native-pixel crop from one cached still; never contact the phone."""
+        started = time.monotonic()
+        cached = self.capture_cache.get(capture_id)
+        if cached is None:
+            return error_result(
+                ErrorCodes.INVALID_ARGUMENT, f"unknown or expired capture_id {capture_id!r}"
+            )
+        jpeg, meta = cached
+        try:
+            crop = (0.0, 0.0, 1.0, 1.0) if original else normalized_crop(
+                crop_x, crop_y, crop_w, crop_h
+            )
+            image, width, height, source_width, source_height = zoom_jpeg(
+                jpeg, crop, int(max_dimension), int(jpeg_quality), original=original
+            )
+        except (TypeError, ValueError) as exc:
+            return error_result(ErrorCodes.INVALID_ARGUMENT, str(exc))
+        except OSError as exc:
+            return error_result(ErrorCodes.CAPTURE_FAILED, f"invalid cached JPEG: {exc}")
+        x, y, w, h = crop
+        return {
+            "success": True,
+            "data": {
+                "capture_id": capture_id,
+                "device_id": meta.get("device_id"),
+                "width": width,
+                "height": height,
+                "crop": {"x": x, "y": y, "w": w, "h": h},
+                "source_width": source_width,
+                "source_height": source_height,
+            },
+            "image": image,
+            "timing": {"total_ms": _ms(time.monotonic() - started)},
+        }
 
     async def preview(
         self,
@@ -752,6 +932,7 @@ class GatewayServer:
         crop_y: Optional[float] = None,
         crop_w: Optional[float] = None,
         crop_h: Optional[float] = None,
+        privacy_blur: Optional[bool] = None,
         timeout: float = 15.0,
     ) -> Dict[str, Any]:
         """Fast low-resolution frame.
@@ -778,8 +959,9 @@ class GatewayServer:
                     )
                 crop_params[k] = float(v)
 
-        # Stream cache is full-frame; skip it when a crop is requested.
-        if not crop_params:
+        # Stream cache is full-frame and never blurred; skip it when a crop
+        # or face blur is requested.
+        if not crop_params and not privacy_blur:
             st = self._streams.get(device_id)
             if st is not None and st.latest is not None:
                 if time.monotonic() - st.latest.received_at <= PREVIEW_FROM_STREAM_MAX_AGE_S:
@@ -793,6 +975,8 @@ class GatewayServer:
         features = (dev.capabilities.get("features") if dev else None) or []
         if "preview_frame" in features:
             params = {"max_dimension": max_dimension, "quality": quality, **crop_params}
+            if privacy_blur:
+                params["privacy_blur"] = True
             result = await self.send_command(
                 device_id,
                 "preview_frame",
@@ -817,6 +1001,7 @@ class GatewayServer:
             crop_y=crop_y,
             crop_w=crop_w,
             crop_h=crop_h,
+            privacy_blur=privacy_blur,
             timeout=timeout + 10,
         )
         if result.get("success") and isinstance(result.get("data"), dict):
@@ -838,6 +1023,8 @@ class GatewayServer:
         crop_y: Optional[float] = None,
         crop_w: Optional[float] = None,
         crop_h: Optional[float] = None,
+        detect: Optional[List[str]] = None,
+        privacy_blur: Optional[bool] = None,
         timeout: float = 30.0,
     ) -> Dict[str, Any]:
         """Run on-device OCR / barcode / image-stats analysis on the phone.
@@ -869,6 +1056,10 @@ class GatewayServer:
                         "crop_x, crop_y, crop_w, crop_h must all be set together",
                     )
                 params[k] = float(v)
+        if detect:
+            params["detect"] = [str(d) for d in detect]
+        if privacy_blur:
+            params["privacy_blur"] = True
         return await self.send_command(
             device_id, "analyze", params=params, timeout=timeout, was_capture=True
         )
@@ -1010,3 +1201,10 @@ class GatewayServer:
                     device_id, "stream_stop", params={"stream_id": st.stream_id}, timeout=5.0
                 )
             )
+
+
+def _iso_local(epoch_ms: float) -> str:
+    """Local-time ISO 8601 with milliseconds and UTC offset."""
+    from datetime import datetime
+
+    return datetime.fromtimestamp(epoch_ms / 1000).astimezone().isoformat(timespec="milliseconds")

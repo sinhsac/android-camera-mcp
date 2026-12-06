@@ -116,6 +116,14 @@ class TcpClient(
         )
     }
 
+    /** A reply followed by a typed binary payload (PNG, MP4); see MessageKind.BLOB. */
+    suspend fun sendJsonThenBlob(obj: JSONObject, blob: ByteArray) {
+        send(
+            encoder.encodeJson(obj.toString().toByteArray(Charsets.UTF_8)),
+            encoder.encodeBlob(blob),
+        )
+    }
+
     private suspend fun send(vararg frames: ByteArray) = withContext(Dispatchers.IO) {
         writeMutex.withLock {
             val out = output ?: throw IOException("Not connected")

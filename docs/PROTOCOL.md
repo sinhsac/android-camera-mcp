@@ -1,12 +1,14 @@
 # Device Protocol (v1)
 
+The protocol version remains **1**. Bench actions, capability fields and typed binary payloads are additive; a phone keeps using the original JPEG frame with an older gateway.
+
 ## Transport
 
 - TCP, initiated by Android.
 - Persistent connection.
 - All messages use explicit framing.
 - Control messages are UTF-8 JSON.
-- Image data is binary JPEG.
+- Image data is binary JPEG or, after feature negotiation, a typed PNG/MP4 blob.
 - TCP reads may split or combine frames; decoders buffer until a complete frame is available.
 
 ## Frame envelope
@@ -22,10 +24,13 @@ The payload begins with a 1-byte message kind:
 
 - `0x01`: UTF-8 JSON control message.
 - `0x02`: binary JPEG payload.
+- `0x03`: typed binary blob; `payload_type` in the preceding JSON response identifies `image/png` or `video/mp4` (the gateway also validates `image/jpeg`).
 
-Maximum frame size is 20 MiB. A length of 0, a length above the maximum, or an
+The same 20 MiB frame limit applies to all three kinds, including the kind byte. A length of 0, a length above the maximum, or an
 unknown kind byte means the stream is out of sync. The receiver closes the
 connection; Android then reconnects with a clean stream.
+
+For a reply with `payload_follows: true`, the next frame on that connection is its payload. JPEG uses kind `0x02`; a typed blob uses kind `0x03`. The gateway checks the JPEG SOI bytes, PNG eight-byte signature, or MP4 `ftyp` at bytes 4–7 against the declared type. A mismatched blob fails the command with `CAPTURE_FAILED`. The phone sends kind `0x03` only after `gateway_features` in the registration ack includes `blob`: an older gateway would close the socket on an unknown kind. Without `blob`, transparent cut-outs become white-background JPEGs and `clip_get` is unavailable.
 
 ## Registration
 
@@ -74,8 +79,10 @@ connection; Android then reconnects with a clean stream.
 The gateway acknowledges with:
 
 ```json
-{"type": "response", "request_id": "register", "success": true, "data": {"message": "registered"}}
+{"type": "response", "request_id": "register", "success": true, "data": {"message": "registered", "gateway_features": ["blob"]}}
 ```
+
+The phone reads `data.gateway_features` before sending any new binary kind. A missing list means no blob support.
 
 ## Capabilities update
 
@@ -102,6 +109,8 @@ Android sends every 10 s:
 
 `state` (idle / capturing / streaming) and `health` are optional (app 0.3.0+).
 The gateway stores them and shows them in `camera_list` / `camera_info`.
+
+The gateway also compares each heartbeat's phone `timestamp_ms` with the host receive time. It keeps the median of the last 12 `host_ms - phone_ms` samples as `clock_offset_ms` in device info. When a command reply has `captured_at_ms` or `started_at_ms`, the gateway adds `host_captured_at` or `host_started_at` as local ISO timestamps, plus `clock_offset_ms`. These are estimates: one-way network latency contributes to the offset. Before the first heartbeat, these host fields are absent.
 
 The gateway answers each one:
 
@@ -148,8 +157,9 @@ waiting commands, or a wait longer than the command's timeout, returns
 | Action | Params | Response data |
 |---|---|---|
 | `get_status` | – | `state`, `device_id`, `camera_id`, `app_version`, `uptime_s`, `commands_handled`, `preview_frames`, `health`, `stream`, `settings` (see below) |
-| `capture` | `quality` 1–100, `max_dimension`, `width`, `height`, `camera_id`, `zoom_ratio`, `torch`, `flash_mode`, `focus_mode`, `exposure_compensation`, `focus_x` + `focus_y` (0..1 upright point to focus and meter on first; needs `focus_point`) (all optional) | `mime_type`, `width`, `height`, `camera_id`, `bytes`, `payload_follows: true` |
-| `preview_frame` | `max_dimension` 160–1280 (default 640), `quality` (default 70) | same as `capture`; frame comes from the live analysis stream (no shutter sequence) |
+| `capture` | `quality` 1–100, `max_dimension`, `width`, `height`, `camera_id`, `zoom_ratio`, `torch`, `flash_mode`, `focus_mode`, `exposure_compensation`, `focus_x` + `focus_y` (0..1 upright focus/meter point), `preset`, `crop_x/y/w/h`, `privacy_blur`, `target`, `isolate`, `target_margin`, `focus_on_crop`, `ensure_sharp`, `stack` 1–8 (feature `clarity`) (all optional) | `mime_type`, `width`, `height`, `camera_id`, `bytes`, `captured_at_ms`, `crop` when applied, `payload_follows: true`; `clarity` (`focus_on_crop`, `ensure_sharp` {`attempts`, `scores`, `kept`, `steady`, `flat`}, `stack` {`requested`, `used`, `frames`, `reduced_for_memory`}, `focus_restored`) when a clarity option was used; `target` + `isolate` routes to `cutout` and may return PNG |
+| `preview_frame` | `max_dimension` 160–1280 (default 640), `quality` (default 70), optional `crop_x/y/w/h`, `privacy_blur`, `target`, `target_margin` | JPEG image data as in `capture`; frame comes from the live analysis stream (no shutter sequence) |
+| `analyze` | `max_dimension` (default 1280, 320–2560), `quality` (default 85), `still` (default false), `include_image` (default false), `ocr`, `barcodes`, `stats` (default true), optional `crop_x/y/w/h`, `detect` (`hands`, `faces`, `objects`), `privacy_blur`, `target` | `width`, `height`, `source`, `box_space`, OCR/barcodes/stats and optional `hands`, `faces`, `objects`; JPEG only when `include_image=true` |
 | `stream_start` | `fps` 0.2–5, `max_dimension` 160–1280, `quality`, `duration_s` 5–300 | `stream_id`, `fps`, `max_dimension`, `duration_s` |
 | `stream_stop` | `stream_id` (optional) | `stopped` (false if nothing was streaming) |
 | `set_zoom` | `zoom_ratio` (required) | `zoom_ratio` applied after clamping |
@@ -158,6 +168,17 @@ waiting commands, or a wait longer than the command's timeout, returns
 | `set_focus` | `mode`: continuous / auto / manual, `distance` 0.0 (infinity) – 1.0 (closest) for manual, `x` + `y` (0..1 upright point, auto only; needs `focus_point`) | `mode`, plus `focused` (auto), `point` + `held: true` (auto at a point) or `distance`, `diopters` (manual) |
 | `set_exposure` | `exposure_compensation` (EV steps, 0 = neutral). Optional: `mode` auto / manual, `iso`, `exposure_time_ns` (manual; needs `manual_exposure`), `ae_lock`, `awb_lock` (bool), `antibanding` off / 50hz / 60hz / auto | EV only: `exposure_compensation` applied after clamping. With any optional field: `mode`, `exposure_compensation`, `iso`, `exposure_time_ns`, `shutter` (manual), `ae_lock`, `awb_lock`, `antibanding` |
 | `select_camera` | `camera_id` (required) | `camera_id`, `capabilities` |
+| `probe` | `rois` (1–8 `{id,x,y,w,h}`), `duration_s` (default 5, 0.5–30), `min_contrast` (default 20, 2–200), `series` (default false) | `frames`, `duration_ms`, `fps`, `started_at_ms`, `camera_id`, `exposure`, `rois` and `summary`; no image |
+| `burst` | `frames` (default 8, 2–24), `fps` (default 5, 0.5–15), `max_dimension` (default 1600, 320–2048), `quality` (default 80), optional `crop_x/y/w/h`, `privacy_blur`, `target` | JPEG contact sheet plus `requested_frames`, actual `frames`, `fps_requested`, actual `fps`, `frame_times_ms`, `started_at_ms`, `cols`, `rows`, `tile_width`, `tile_height` |
+| `wait_change` | `mode` (`change`, `stable`, `hands_clear`, `gesture`, `pointing`), optional `x/y/w/h`, `threshold`, `stable_s`, `timeout_s`, `include_image`, `max_dimension`, `quality`, `gesture`, `privacy_blur`, `target` | `reason`, `elapsed_ms`; pixel modes add `changed_fraction`, `changed_box`, `camera_moving`, `frames`, `roi`, `started_at_ms`; hand modes add `checks`, `hands`, optional `point`; JPEG when requested |
+| `ml` | `op` (default `status`: `status`, `enable`, `disable`, `download`, `benchmark`, `delete`, `blur_faces`); `model` for model operations; `enabled` for `blur_faces` (default true); optional wire-only `benchmark` on `enable` (default true) | `tier`, `device`, `always_blur_faces`, `models` with id, size, enabled/state/recommended and optional benchmark |
+| `cutout` | One of `x`+`y`, `box`, `label`, `from_pointing`, or `target`; optional `crop_x/y/w/h`, `background`, `tight`, `max_dimension`, `feather_px`, `refine`, `still`, `privacy_blur`, `target_margin`; wire-only `quality` (default 92, 1–100), `pointing_timeout_s` (default 20) | PNG for transparent background with blob support, otherwise JPEG; `object_box`, `region`, `area_fraction`, `source_width/height`, `background`, `segment_ms`, `refine_ms`, `selection`, plus image metadata |
+| `target_set` | One of `box`, `x`+`y`, `label`, `from_pointing`; `follow_focus`, `resegment`, `include_image` (all default true) | `active`, `state`, `box`, `center`, `score`, `tracked_frames`, `tracking_fps`, `selected`, `follow_focus`, `resegment`, `resegments`, `trajectory`; optional outlined JPEG |
+| `target_status` | `include_image` (default false) | current target status and optional outlined JPEG |
+| `target_clear` | none | `cleared: true` |
+| `clip` | `seconds` (default 3, 0.5–15), `fps` (default 30, 5–30), `max_dimension` (default 1280, 320–1920), `keyframes` (default 8, 2–16), optional `crop_x/y/w/h`, `target`, `target_margin`; wire-only `quality` (default 80, 1–100) and `sheet_max_dimension` (default 1600, 480–2048) | JPEG keyframe sheet; `clip_id`, `frames`, `duration_ms`, actual `fps`, `video_width`, `video_height`, `video_bytes`, `keyframe_times_ms`, `started_at_ms`, `mp4_available` |
+| `clip_get` | `clip_id` | MP4 as `payload_type: "video/mp4"`, `bytes`, `payload_follows: true`; only after blob negotiation; rejects files over 19 MiB |
+| `clip_frames` | `clip_id`, `at_ms` (1–16 times), `max_dimension` (default 960, 160–1920 per extracted frame), optional wire-only `quality` (default 85, 1–100) | one JPEG frame or a labelled JPEG sheet (sheet long-edge limit at least 1280), `clip_id`, `at_ms`, image metadata |
 
 Capture sizing: `max_dimension`, `width` and `height` are upper bounds. The
 image keeps its aspect ratio and is never upscaled. Pixels are rotated upright
@@ -166,6 +187,17 @@ applies when the image is re-encoded (resized or rotated); an untouched sensor
 JPEG is sent as-is.
 
 A control the active camera does not support returns `UNSUPPORTED_CONTROL`.
+
+### Bench, AI, target and clip action details
+
+- `probe` samples its `rois` on the live analysis feed. Each ROI result includes `id`, normalized `box`, `state` (`blinking`, `steady`, `turned_on`, `turned_off`, `changing`, or `no_data`), `lit`, `color`, `brightness` (`mean`, `min`, `max`, `contrast`), `frequency_hz`, `period_ms`, `period_jitter_ms`, `duty`, `initial_on`, `edges_ms`, `pattern_ms`, `saturated` and `warnings`; `series=true` adds a downsampled `[t_ms, brightness]` series. The feed is usually near 30 fps, depending on the camera.
+- `burst` samples live frames and sends one JPEG contact sheet. `target=true` keeps the sheet tiles centered on the tracked target. `wait_change` watches a normalized region; `mode` defaults to `change`, with threshold 0.02 for `change` and 0.01 for `stable` unless supplied (clamped to 0.001–1). Pixel-mode `stable_s` defaults to 1 and is clamped to 0.2–30; `timeout_s` defaults to 20 and is clamped to 1–60. `include_image` defaults to true, `quality` to 80, `max_dimension` to 1280 (320–2048 in pixel modes) and `gesture` to `Thumb_Up`. Hand modes need the enabled `gestures` model and report `hands`, `checks` and optionally `point`; they ignore region coordinates, including those substituted by `target=true`. The phone's own hand-mode `stable_s` default is 0.5 s (0.6 s for pointing) and `max_dimension` default is 960 (320–1600), but the MCP tool sends 1 s and 1280 by default.
+- `ml` manages the four downloadable model ids: `gestures`, `faces`, `segmenter`, `objects`. They start disabled. `enable` downloads a missing file with pinned URL, size and SHA-256 checks, enables it, then tries a GPU/NPU/CPU benchmark if none is stored. `blur_faces` toggles always-on face pixelation and needs enabled `faces`. `detect` on `analyze` accepts `hands`, `faces` or `objects` and adds matching arrays of normalized detections.
+- `cutout` uses the enabled `segmenter` model. A label also uses `objects`; pointing also uses `gestures`. Defaults: `background` is `transparent` with blob support or `white` otherwise, `tight=true`, `max_dimension=2048` (`0` for native region resolution), `feather_px=1`, `refine=true`, `still=true`. Positive `max_dimension` is clamped to 320–8192 and output is capped at 8 million pixels. Transparent output uses `image/png`; other backgrounds (`white`, `black`, `blur`, `dim`) use `image/jpeg`. `object_box` is normalized within the captured image; `object_box_frame` maps it to the full frame when a crop was used.
+- `target_set` starts one `TemplateTracker` on the live feed. A box needs no model; a point needs `segmenter`, a label needs `objects`, and pointing needs `gestures` plus `segmenter`. `target_status` adds `velocity_per_s` when enough trajectory data exists and may report `state: "lost"`; `target_clear` stops tracking. `target=true` is accepted on `capture`, `preview_frame`, `analyze`, `burst`, `wait_change`, `cutout` and `clip`. The phone substitutes a crop around the current target; the default `target_margin` is 0.15 of target size, clamped to 0–2. `capture` with `isolate=true` or `cutout` runs the cut-out path; `burst` and `clip` follow the target during recording. A missing or lost target returns `TARGET_NONE` or `TARGET_LOST`.
+- `clip` records H.264 MP4 on the phone and returns only a JPEG keyframe sheet and metadata. The phone retains three recent clips. `clip_get` transfers the MP4 as a typed blob only if the gateway announced `blob`; it rejects files larger than 19 MiB. `clip_frames` extracts one JPEG or a contact sheet at `at_ms` times. Always-on face blur rejects clips with `PRIVACY_BLUR` because video frames are not blurred.
+
+`keep=true` on the MCP `camera_capture` tool is a gateway option, not a phone protocol field: the gateway asks for a full-resolution JPEG, caches it under `capture_id`, and returns a smaller display JPEG. `camera_zoom` reads that cache without another phone command. The cache expires entries after five minutes and holds at most three per device and 80 MiB total.
 
 ### Exposure and focus point (app 0.6.0+)
 
@@ -221,10 +253,15 @@ per command and passes the numbers to the MCP tool result.
 
 ### Feature flags
 
-`capabilities.features` (app 0.3.0+) lists optional protocol features:
-`timeout_ms`, `health`, `timing`, and `preview_frame` + `stream` when the
-active camera delivers live frames. The gateway only sends `preview_frame`
-to devices that advertise it.
+`capabilities.features` lists optional protocol features. The current phone reports:
+
+| Always reported | Reported only when the active camera delivers live frames |
+|-----------------|-------------------------------------------------------------|
+| `timeout_ms`, `health`, `timing`, `capture_presets`, `log_upload`, `crop`, `analyze`, `ocr`, `barcode`, `settings`, `ml`, `cutout`, `privacy_blur`, `clarity` | `preview_frame`, `stream`, `probe`, `burst`, `wait_change`, `wait_hands`, `target`, `clip` |
+
+The gateway only sends `preview_frame` to devices that advertise it. The new MCP tools check feature flags before calling an older phone, returning `UNSUPPORTED_CONTROL` when unsupported.
+
+New capability fields include top-level `preview_frames` (boolean) and `ml: {"tier":"basic|standard|high","ready":[...],"always_blur_faces":false}`. `ready` lists models that are both enabled and downloaded. The tier is a recommendation, not a hard block. `capture_presets` lists the four named profiles. Per-camera `focus_point`, `manual_exposure`, `ae_lock`, `awb_lock` and `antibanding_modes` describe Camera2 controls; `iso_range` and `exposure_time_range_ns` appear when manual exposure is supported. The active camera's controls and ranges are also repeated at the top level. `camera_info` adds the gateway's `clock_offset_ms` to its device record.
 
 ## Response
 
@@ -244,9 +281,10 @@ to devices that advertise it.
 ```
 
 When `payload_follows` is true, the **next frame on the same connection** is
-the JPEG. Android writes both frames under one lock, so no other frame can sit
-between them. The gateway completes the request only when the JPEG has arrived;
-a JPEG that arrives after its request timed out is discarded and never attached
+the payload: kind `0x02` for JPEG, kind `0x03` for `payload_type: "image/png"`
+or `"video/mp4"`. Android writes the JSON and binary frames under one lock, so
+no other frame can sit between them. The gateway completes the request only
+after the payload arrives; a late payload is discarded rather than attached
 to a later request.
 
 ## Error response
@@ -271,6 +309,10 @@ Error codes:
 - `INTERNAL_ERROR`
 - `REQUEST_TIMEOUT` (phone gave up under `timeout_ms`)
 - `THERMAL_LIMIT` (streaming refused: phone too hot)
+- `ML_NOT_ENABLED` (required model is off or missing)
+- `ML_FAILED` (model load, inference or segmentation failed)
+- `TARGET_NONE` / `TARGET_LOST` (no tracked target, or tracking lost it)
+- `PRIVACY_BLUR` (stream or clip cannot satisfy always-on face blur)
 
 Gateway-side codes returned to MCP: `REQUEST_TIMEOUT`, `RATE_LIMITED`,
 `DEVICE_OFFLINE`, `DEVICE_DISCONNECTED`, `STREAM_NOT_ACTIVE`.
@@ -300,6 +342,9 @@ followed by the JPEG frame, written under the same lock as command replies.
 
 - The gateway also stops the stream (sends `stream_stop`) when no client asked
   for a frame for `idle_timeout_s` (default 30 s), or 5 s after `duration_s`.
+- A new `stream_start` is rejected with `PRIVACY_BLUR` while always-on face blur
+  is enabled. Enabling that setting stops a running stream (`ml` reply data
+  `stream_stopped: true`).
 
 ## Protocol requirements
 

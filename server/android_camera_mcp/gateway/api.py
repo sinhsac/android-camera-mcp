@@ -36,6 +36,9 @@ MAX_COMMAND_TIMEOUT_S = 120.0
 
 _CAPTURE_KEYS = {
     "device_id",
+    "focus_on_crop",
+    "ensure_sharp",
+    "stack",
     "camera_id",
     "width",
     "height",
@@ -53,6 +56,8 @@ _CAPTURE_KEYS = {
     "crop_h",
     "focus_x",
     "focus_y",
+    "privacy_blur",
+    "keep",
     "timeout",
 }
 
@@ -165,6 +170,15 @@ class ApiServer:
             if "timeout" in kwargs:
                 kwargs["timeout"] = min(float(kwargs["timeout"]), MAX_COMMAND_TIMEOUT_S)
             return encode_result(await gw.capture(**kwargs))
+        if method == "zoom":
+            allowed = {
+                "capture_id", "crop_x", "crop_y", "crop_w", "crop_h",
+                "max_dimension", "jpeg_quality", "original",
+            }
+            unknown = set(params) - allowed
+            if unknown:
+                raise ValueError(f"Unknown zoom params: {sorted(unknown)}")
+            return encode_result(await gw.zoom(**params))
         if method == "status":
             return encode_result(await gw.status(str(params["device_id"])))
         if method == "analyze":
@@ -182,6 +196,8 @@ class ApiServer:
                     "crop_y",
                     "crop_w",
                     "crop_h",
+                    "detect",
+                    "privacy_blur",
                     "timeout",
                 )
                 if params.get(k) is not None
@@ -202,6 +218,8 @@ class ApiServer:
             for k in ("crop_x", "crop_y", "crop_w", "crop_h"):
                 if params.get(k) is not None:
                     preview_kwargs[k] = float(params[k])
+            if params.get("privacy_blur"):
+                preview_kwargs["privacy_blur"] = True
             return encode_result(
                 await gw.preview(str(params["device_id"]), **preview_kwargs)
             )
