@@ -51,3 +51,15 @@
 **Decision:** No pairing or token.
 
 **Reason:** The system is used only on a trusted home LAN. Revisit before exposing the gateway port anywhere else.
+
+## ADR-009: Close the camera when idle
+
+**Decision:**
+- The phone closes the camera after a set time without a camera command: 1 minute by default; 30 s, 5 min or Never in Settings.
+- The next command opens it again, puts back zoom, exposure compensation, torch and a held focus point (manual ISO, shutter and focus were already restored), and waits up to 1.5 s for auto exposure and focus to settle. `timing_ms.open` reports the extra time.
+- A running stream keeps the camera open; a stream with no command for 10 minutes is stopped (a safety net for later long-running frame users).
+- `get_status` reports `camera_open` and `camera_idle_close_s`.
+
+**Reason:** The camera was bound from Connect to Disconnect, running the sensor, image processor and 3A at about 30 fps with every frame thrown away. A POCO F1 sitting idle and connected, on battery, measured 39 °C. Agents call the camera in bursts with long pauses in between, so a short idle timeout keeps a session responsive and costs nothing between sessions.
+
+**Trade-off:** The first command after a pause takes longer, about 1 s. The foreground service must be allowed to open the camera again from the background. If a phone refuses, the error says so and names the Never setting.

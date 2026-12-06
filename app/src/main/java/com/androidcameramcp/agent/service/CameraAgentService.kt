@@ -66,6 +66,8 @@ class CameraAgentService : LifecycleService() {
         val deviceId: String = "",
         val cameras: String = "",
         val cameraError: String = "",
+        /** A camera is bound; false while it is closed to save power (or not started). */
+        val cameraOpen: Boolean = false,
         /** elapsedRealtime when the gateway accepted the registration, 0 if not registered. */
         val onlineSince: Long = 0L,
         val lastRxAt: Long = 0L,
@@ -104,9 +106,12 @@ class CameraAgentService : LifecycleService() {
     override fun onCreate() {
         super.onCreate()
         cameraExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "camera-capture") }
-        camera = CameraController(this, cameraExecutor) { err ->
-            _status.update { it.copy(cameraError = err) }
-        }
+        camera = CameraController(
+            this,
+            cameraExecutor,
+            onCameraError = { err -> _status.update { it.copy(cameraError = err) } },
+            onOpenChanged = { open -> _status.update { it.copy(cameraOpen = open) } },
+        )
         TraceLog.i(tag, "Service created")
     }
 

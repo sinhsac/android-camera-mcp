@@ -1,9 +1,11 @@
 package com.androidcameramcp.agent.agent
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.SystemClock
 import android.provider.Settings
 import android.graphics.BitmapFactory
+import com.androidcameramcp.agent.AgentPrefs
 import com.androidcameramcp.agent.camera.CameraController
 import com.androidcameramcp.agent.camera.ExposureRequest
 import com.androidcameramcp.agent.vision.NormPoint
@@ -94,6 +96,14 @@ class AgentCore(
 
     private var tcp: TcpClient? = null
     private var heartbeatJob: Job? = null
+
+    /** Closes the camera after [AgentPrefs.getCameraIdleCloseSec] without a camera command. */
+    private var idleJob: Job? = null
+    @Volatile private var lastCameraUseAt = SystemClock.elapsedRealtime()
+    // Kept in a field: SharedPreferences holds change listeners weakly.
+    private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == AgentPrefs.KEY_CAMERA_IDLE_CLOSE_S) scope.launch { scheduleIdleClose() }
+    }
     private var logUploadJob: Job? = null
     private val sceneAnalyzer = SceneAnalyzer()
 
@@ -110,6 +120,8 @@ class AgentCore(
     private class Timing {
         val receivedAt = SystemClock.elapsedRealtime()
         var queueMs = 0L
+        /** Time to open the camera when it was closed to save power. */
+        var openMs = 0L
         var captureMs = 0L
         var encodeMs = 0L
         fun elapsed() = SystemClock.elapsedRealtime() - receivedAt
@@ -118,6 +130,7 @@ class AgentCore(
             .put("capture", captureMs)
             .put("encode", encodeMs)
             .put("total", elapsed())
+            .apply { if (openMs > 0) put("open", openMs) }
     }
 
     /** Result of a command: JSON data, plus an image when payload_follows. */
@@ -139,10 +152,16 @@ class AgentCore(
         )
         tcp = client
         client.connect(host, port)
+        // The service opened the camera on Connect; close it if no command comes.
+        AgentPrefs.prefs(context).registerOnSharedPreferenceChangeListener(prefsListener)
+        scheduleIdleClose()
     }
 
     fun stop() {
         TraceLog.i(tag, "Stopping agent")
+        AgentPrefs.prefs(context).unregisterOnSharedPreferenceChangeListener(prefsListener)
+        idleJob?.cancel()
+        idleJob = null
         heartbeatJob?.cancel()
         heartbeatJob = null
         streamer.stop("agent stopped", notify = false)
@@ -476,8 +495,59 @@ class AgentCore(
         val waitStart = SystemClock.elapsedRealtime()
         return cameraMutex.withLock {
             timing?.queueMs = SystemClock.elapsedRealtime() - waitStart
-            camera.ensureStarted()
-            block()
+            idleJob?.cancel()
+            try {
+                val openStart = SystemClock.elapsedRealtime()
+                val wasOpen = camera.isOpen
+                camera.ensureStarted()
+                if (!wasOpen) timing?.openMs = SystemClock.elapsedRealtime() - openStart
+                block()
+            } finally {
+                lastCameraUseAt = SystemClock.elapsedRealtime()
+                scheduleIdleClose()
+            }
+        }
+    }
+
+    /**
+     * (Re)start the idle check. It runs on the main thread like all camera
+     * calls and takes [cameraMutex], so it never closes the camera while a
+     * command uses it.
+     */
+    private fun scheduleIdleClose() {
+        idleJob?.cancel()
+        idleJob = null
+        if (AgentPrefs.getCameraIdleCloseSec(context) <= 0) return
+        idleJob = scope.launch {
+            var wait = 0L
+            while (isActive) {
+                if (wait > 0) delay(wait)
+                wait = cameraMutex.withLock { idleCheck() } ?: break
+            }
+        }
+    }
+
+    /** One idle check, under [cameraMutex]. @return ms until the next check, or null to stop checking. */
+    private fun idleCheck(): Long? {
+        if (!camera.isOpen) return null
+        val timeoutMs = AgentPrefs.getCameraIdleCloseSec(context) * 1000L
+        val idleMs = SystemClock.elapsedRealtime() - lastCameraUseAt
+        return when (
+            val d = CameraIdlePolicy.decide(
+                SystemClock.elapsedRealtime(), lastCameraUseAt, timeoutMs, camera.hasFrameUsers,
+            )
+        ) {
+            CameraIdlePolicy.Decision.Never -> null
+            is CameraIdlePolicy.Decision.CheckAgainIn -> d.ms
+            CameraIdlePolicy.Decision.Close -> {
+                camera.closeIdle("no camera command for ${idleMs / 1000} s")
+                null
+            }
+            CameraIdlePolicy.Decision.StopFrameUsersAndClose -> {
+                streamer.stop("no command for ${idleMs / 60_000} min")
+                camera.closeIdle("stream unused for ${idleMs / 60_000} min")
+                null
+            }
         }
     }
 
@@ -719,6 +789,8 @@ class AgentCore(
         put("uptime_s", (SystemClock.elapsedRealtime() - startedAt) / 1000)
         put("commands_handled", handled.get())
         put("preview_frames", camera.previewFramesAvailable)
+        put("camera_open", camera.isOpen)
+        put("camera_idle_close_s", AgentPrefs.getCameraIdleCloseSec(context))
         put("health", DeviceHealth.snapshot(context))
         put("stream", streamer.info() ?: JSONObject.NULL)
         put("settings", camera.settingsJson())

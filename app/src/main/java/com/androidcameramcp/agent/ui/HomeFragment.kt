@@ -214,6 +214,13 @@ class HomeFragment : Fragment() {
         b.valCommands.text = getString(R.string.commands_count, status.commandsOk, status.commandsFailed)
         b.valLastCommand.text = status.lastCommand.ifEmpty { "—" }
         b.valStream.text = status.stream.ifEmpty { getString(R.string.stream_off) }
+        b.valCamera.setText(
+            when {
+                !status.running -> R.string.camera_off
+                status.cameraOpen -> R.string.camera_open
+                else -> R.string.camera_idle
+            },
+        )
 
         b.btnConnect.isEnabled = !status.running
         b.btnDisconnect.isEnabled = status.running

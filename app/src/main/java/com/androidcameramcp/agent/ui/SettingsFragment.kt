@@ -106,6 +106,7 @@ class SettingsFragment : Fragment() {
         }
 
         binding.btnClearHistory.setOnClickListener { confirmClearHistory() }
+        setupIdleClose()
         binding.btnGrantPermissions.setOnClickListener { host?.requestPermissions() }
         binding.btnBattery.setOnClickListener { host?.openBatterySettings() }
 
@@ -188,6 +189,25 @@ class SettingsFragment : Fragment() {
                 HistoryAdapter.formatSize(stats.totalImageBytes),
             )
             b.btnClearHistory.isEnabled = stats.totalCount > 0
+        }
+    }
+
+    private fun setupIdleClose() {
+        val ctx = requireContext()
+        val chips = mapOf(
+            30 to R.id.chipIdle30,
+            60 to R.id.chipIdle60,
+            300 to R.id.chipIdle300,
+            0 to R.id.chipIdleNever,
+        )
+        val current = AgentPrefs.getCameraIdleCloseSec(ctx)
+        // A value set some other way shows the nearest choice.
+        val shown = if (current == 0) 0 else chips.keys.filter { it > 0 }.minBy { kotlin.math.abs(it - current) }
+        binding.chipsIdleClose.check(chips.getValue(shown))
+        binding.chipsIdleClose.setOnCheckedStateChangeListener { _, checkedIds ->
+            val seconds = chips.entries.firstOrNull { it.value == checkedIds.firstOrNull() }?.key
+                ?: return@setOnCheckedStateChangeListener
+            AgentPrefs.setCameraIdleCloseSec(ctx, seconds)
         }
     }
 

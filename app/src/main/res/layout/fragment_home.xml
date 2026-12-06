@@ -165,6 +165,11 @@
                     </TableRow>
 
                     <TableRow>
+                        <TextView style="@style/Widget.App.KeyLabel" android:text="@string/label_camera" />
+                        <TextView android:id="@+id/valCamera" style="@style/Widget.App.KeyValue" />
+                    </TableRow>
+
+                    <TableRow>
                         <TextView style="@style/Widget.App.KeyLabel" android:text="@string/label_phone" />
                         <TextView android:id="@+id/valPhone" style="@style/Widget.App.KeyValue" />
                     </TableRow>

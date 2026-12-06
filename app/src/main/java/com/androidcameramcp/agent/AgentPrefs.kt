@@ -2,6 +2,7 @@ package com.androidcameramcp.agent
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.androidcameramcp.agent.agent.CameraIdlePolicy
 import com.androidcameramcp.agent.service.CameraAgentService
 
 /**
@@ -14,12 +15,16 @@ object AgentPrefs {
     private const val KEY_HISTORY_ENABLED = "history_enabled"
     private const val KEY_HISTORY_MAX_ENTRIES = "history_max_entries"
     private const val KEY_HISTORY_SAVE_PREVIEW = "history_save_preview_images"
+    const val KEY_CAMERA_IDLE_CLOSE_S = "camera_idle_close_s"
+
+    /** Choices offered in Settings for closing the idle camera, in seconds (0 = never). */
+    val CAMERA_IDLE_CLOSE_CHOICES = listOf(30, 60, 300, 0)
 
     const val DEFAULT_HISTORY_MAX_ENTRIES = 200
     const val MIN_HISTORY_MAX_ENTRIES = 10
     const val MAX_HISTORY_MAX_ENTRIES = 2000
 
-    private fun prefs(context: Context): SharedPreferences =
+    fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     fun getHost(context: Context): String =
@@ -64,5 +69,13 @@ object AgentPrefs {
 
     fun setSavePreviewImages(context: Context, save: Boolean) {
         prefs(context).edit().putBoolean(KEY_HISTORY_SAVE_PREVIEW, save).apply()
+    }
+
+    /** Seconds without a camera command before the camera closes; 0 = keep it open. */
+    fun getCameraIdleCloseSec(context: Context): Int =
+        prefs(context).getInt(KEY_CAMERA_IDLE_CLOSE_S, CameraIdlePolicy.DEFAULT_IDLE_CLOSE_S).coerceAtLeast(0)
+
+    fun setCameraIdleCloseSec(context: Context, seconds: Int) {
+        prefs(context).edit().putInt(KEY_CAMERA_IDLE_CLOSE_S, seconds.coerceAtLeast(0)).apply()
     }
 }

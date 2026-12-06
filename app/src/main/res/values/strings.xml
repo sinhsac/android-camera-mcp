@@ -30,6 +30,17 @@
     <string name="commands_count">%1$d ok · %2$d failed</string>
     <string name="busy_now">Working: %1$s</string>
     <string name="stream_off">off</string>
+    <string name="label_camera">Camera</string>
+    <string name="camera_open">open</string>
+    <string name="camera_idle">idle, closed to save battery (opens on the next command)</string>
+    <string name="camera_off">off</string>
+    <string name="settings_power_title">Battery &amp; heat</string>
+    <string name="settings_idle_close_label">Close the camera when idle</string>
+    <string name="settings_idle_close_help">Closes the camera when no agent has used it for this long. The next command opens it again (about 1 s slower). Saves battery and keeps the phone cool. Never keeps it open while connected.</string>
+    <string name="settings_idle_30s">30 s</string>
+    <string name="settings_idle_1min">1 min</string>
+    <string name="settings_idle_5min">5 min</string>
+    <string name="settings_idle_never">Never</string>
     <string name="gateway_not_set">Not configured (open Settings)</string>
     <string name="configure_gateway_first">Configure Gateway host in Settings first</string>
 
