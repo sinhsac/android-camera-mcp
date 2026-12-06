@@ -294,6 +294,11 @@ class CameraController(
 
     /** Bind the camera if it is not bound (e.g. after an earlier failure). */
     suspend fun ensureStarted() {
+        if (camera != null && stuckForMs() > STUCK_MS) {
+            needsProviderReset = true
+            invalidate("camera stuck in ${lastStateType} for ${stuckForMs() / 1000}s")
+        }
+        if (needsProviderReset) resetProvider()
         if (camera != null) return
         val owner = lifecycleOwner
             ?: throw CameraOpException(CAMERA_UNAVAILABLE, "Camera not started")
@@ -336,6 +341,10 @@ class CameraController(
      */
     fun invalidate(reason: String) {
         TraceLog.w(tag, "Reopening camera on next command: $reason")
+        // A rebind reuses CameraX's internal camera object. If that object is
+        // wedged (e.g. the camera HAL restarted while it was opening), only a
+        // fresh CameraX instance recovers, so reset the provider as well.
+        if (stuckForMs() > 0) needsProviderReset = true
         val owner = lifecycleOwner
         camera?.let { cam -> if (owner != null) cam.cameraInfo.cameraState.removeObservers(owner) }
         imageAnalysis?.clearAnalyzer()
@@ -347,6 +356,43 @@ class CameraController(
         camera = null
         imageCapture = null
         imageAnalysis = null
+    }
+
+    // ---- Recovery from a wedged CameraX camera ----
+
+    /** Last public camera state, and how long it has been OPENING/CLOSING. */
+    @Volatile private var lastStateType: CameraState.Type? = null
+    private val transition = TransitionClock { SystemClock.elapsedRealtime() }
+    @Volatile private var needsProviderReset = false
+
+    private fun stuckForMs(): Long = transition.stuckForMs()
+
+    private fun noteState(type: CameraState.Type) {
+        lastStateType = type
+        transition.note(type == CameraState.Type.OPENING || type == CameraState.Type.CLOSING)
+    }
+
+    /**
+     * Shut down CameraX completely so the next bind creates new internal
+     * camera objects. Used after a camera got stuck opening/closing, which a
+     * normal unbind/rebind cannot clear. Settings stay as they are.
+     */
+    private suspend fun resetProvider() {
+        needsProviderReset = false
+        val p = provider ?: return
+        TraceLog.w(tag, "Restarting CameraX (camera was stuck)")
+        try {
+            p.unbindAll()
+            @Suppress("VisibleForTests")
+            p.shutdownAsync().await()
+        } catch (e: Exception) {
+            TraceLog.w(tag, "CameraX shutdown failed: ${e.message}")
+        }
+        provider = null
+        camera = null
+        imageCapture = null
+        imageAnalysis = null
+        transition.reset()
     }
 
     fun setFrameSink(sink: ((ImageProxy) -> Unit)?) {
@@ -428,7 +474,9 @@ class CameraController(
         }
 
         var lastType: CameraState.Type? = null
+        transition.reset()
         cam.cameraInfo.cameraState.observe(owner) { state ->
+            noteState(state.type)
             if (state.type != lastType) {
                 lastType = state.type
                 TraceLog.d(tag, "Camera $id state ${state.type}")
@@ -1219,6 +1267,9 @@ class CameraController(
         const val CAPTURE_TIMEOUT_MS = 20_000L
         const val FRAME_TIMEOUT_MS = 4_000L
         private val ANALYSIS_SIZE = Size(1280, 960)
+
+        /** A camera OPENING/CLOSING longer than this is treated as stuck. */
+        const val STUCK_MS = 8_000L
 
         /** Starting values for manual exposure when nothing was measured yet. */
         private const val DEFAULT_ISO = 100
