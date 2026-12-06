@@ -42,7 +42,7 @@ Inputs:
 - `focus_mode` (`auto|continuous`), `exposure_compensation`
 - `preset` (`general|document|macro|low_light`): phone-side profile; explicit args win
 - `crop_x`, `crop_y`, `crop_w`, `crop_h` (0..1, upright): ROI cropped **on the phone** before upload; `max_dimension` then applies to that ROI
-- `focus_x`, `focus_y` (0..1, upright, same coords as `crop_*`): focus and meter on this point before the shot, then hold it (needs `focus_point`)
+- `focus_x`, `focus_y` (0..1, upright, same coords as `crop_*`): focus and meter on this point before the shot, then hold it (needs `focus_point` on the camera used: the `camera_id` camera when given, else the active one)
 
 Recommended framing workflow: `camera_preview` → pick ROI → `camera_capture(crop_*=..., max_dimension=1600)` (optionally with `zoom_ratio`).
 

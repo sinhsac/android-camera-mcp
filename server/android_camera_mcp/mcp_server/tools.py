@@ -181,11 +181,17 @@ def create_mcp_server(backend: Any) -> FastMCP:
         _trace(tool, device_id, t0, result)
         return result
 
-    async def _missing_controls(device_id: str, needed: List[str]) -> Optional[str]:
-        """Error text when the active camera does not report every control in
+    async def _missing_controls(
+        device_id: str, needed: List[str], camera_id: Optional[str] = None,
+    ) -> Optional[str]:
+        """Error text when the camera does not report every control in
         `needed`, else None. Older app versions ignore parameters they do not
         know, so this is checked here instead of trusting a silent success.
-        Unknown or offline devices pass; the command itself reports that."""
+
+        The active camera is checked, or the `camera_id` camera when the call
+        switches to it first (its entry in capabilities.cameras). Unknown or
+        offline devices and unknown camera ids pass; the command itself
+        reports those."""
         if not needed:
             return None
         try:
@@ -194,14 +200,28 @@ def create_mcp_server(backend: Any) -> FastMCP:
             return None
         if not info:
             return None
-        controls = (info.get("capabilities") or {}).get("controls") or []
+        caps = info.get("capabilities") or {}
+        controls = caps.get("controls") or []
+        which = f"Active camera {info.get('camera_id')}"
+        hint = "pick another camera with camera_select_lens"
+        if camera_id is not None:
+            entry = next(
+                (c for c in caps.get("cameras") or []
+                 if isinstance(c, dict) and str(c.get("id")) == str(camera_id)),
+                None,
+            )
+            if entry is not None:
+                controls = entry.get("controls") or []
+                which = f"Camera {camera_id}"
+                hint = "choose a camera_id whose controls include it (see camera_info)"
+            elif str(camera_id) != str(info.get("camera_id")):
+                return None
         missing = [c for c in needed if c not in controls]
         if not missing:
             return None
         return (
-            f"[UNSUPPORTED_CONTROL] Active camera {info.get('camera_id')} does not report "
-            f"{', '.join(missing)} (controls: {controls}). Update the phone app or pick "
-            "another camera with camera_select_lens."
+            f"[UNSUPPORTED_CONTROL] {which} does not report "
+            f"{', '.join(missing)} (controls: {controls}). Update the phone app or {hint}."
         )
 
     async def _image_call(tool: str, device_id: str, label: str, coro: Any) -> list:
@@ -330,12 +350,12 @@ def create_mcp_server(backend: Any) -> FastMCP:
         Combine with zoom_ratio for optical/digital zoom into the scene first.
         focus_x/focus_y: focus and meter on this point (0..1, same upright
         coords as crop_*) before the shot; the focus is then held there. Needs
-        focus_point in the camera's controls.
+        focus_point in the controls of the camera used (camera_id if given).
         """
         if focus_x is not None or focus_y is not None:
             if focus_x is None or focus_y is None:
                 return [TextContent(type="text", text="Capture failed: [INVALID_ARGUMENT] focus_x and focus_y must be set together")]
-            missing = await _missing_controls(device_id, ["focus_point"])
+            missing = await _missing_controls(device_id, ["focus_point"], camera_id=camera_id)
             if missing:
                 return [TextContent(type="text", text=f"Capture failed: {missing}")]
         return await _image_call(
